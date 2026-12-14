@@ -5,10 +5,21 @@
 # API는 아래 컨테이너 라벨로 선언되고, traefik의 docker provider가 그것을 읽는다.
 # blue-green은 "어느 색 컨테이너가 떠 있는지"로 결정된다.
 
+# 컨테이너 stdout 로그 상한. dockerd에 기본 상한이 없어(daemon.json 없음) 지정하지 않으면 json 로그가 끝없이 큰다.
+# 2026-12-14 같은 호스트의 다른 컨테이너 로그가 5.4G까지 커져 루트 디스크를 채웠고, Valkey가 쓰기를 거부하고(MISCONF)
+# API가 헬스체크 실패로 라우팅에서 빠졌다. 앱 로그는 바인드마운트한 logs 디렉터리의 파일에 따로 남으므로 stdout은 짧게 둔다.
+# ComposeLogLimitTest가 모든 서비스에 이 설정이 붙어 있는지 본다.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   kokomen-api-blue:
     image: samhap/kokomen-interview-api:prod
     container_name: kokomen-api-blue
+    logging: *default-logging
     restart: on-failure:3
     # SIGTERM 뒤 SIGKILL까지의 유예. deploy.sh·rollback.sh의 GRACEFUL_SHUTDOWN_WAIT와 같고 이유는 deploy.sh에 적었다
     # (웹 서버 종료 단계 60초 + 채점 실행기 대기 100초 + 여유). docker stop을 -t 없이 부를 때도 이 값을 쓴다.
@@ -66,6 +77,7 @@ services:
   kokomen-api-green:
     image: samhap/kokomen-interview-api:prod
     container_name: kokomen-api-green
+    logging: *default-logging
     restart: on-failure:3
     # SIGTERM 뒤 SIGKILL까지의 유예. deploy.sh·rollback.sh의 GRACEFUL_SHUTDOWN_WAIT와 같고 이유는 deploy.sh에 적었다
     # (웹 서버 종료 단계 60초 + 채점 실행기 대기 100초 + 여유). docker stop을 -t 없이 부를 때도 이 값을 쓴다.
@@ -123,6 +135,7 @@ services:
   node:
     image: prom/node-exporter
     container_name: kokomen-node-prod
+    logging: *default-logging
     restart: unless-stopped
     pid: host
     command:
@@ -137,6 +150,7 @@ services:
   promtail:
     image: grafana/promtail
     container_name: kokomen-promtail-prod
+    logging: *default-logging
     volumes:
       - ./promtail/promtail.yaml:/etc/promtail/promtail.yaml
       - ./app/logs:/logs/app
@@ -154,6 +168,7 @@ services:
   kokomen-mysql-prod:
     image: mysql:8.4
     container_name: kokomen-mysql-prod
+    logging: *default-logging
     command:
       [
         "mysqld",
@@ -187,6 +202,7 @@ services:
   kokomen-redis-prod:
     image: valkey/valkey:8.0.1
     container_name: kokomen-redis-prod
+    logging: *default-logging
     restart: unless-stopped
     volumes:
       - redis-prod-data:/data
