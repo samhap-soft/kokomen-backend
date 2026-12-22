@@ -25,6 +25,7 @@ import com.samhap.kokomen.global.BaseControllerTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewEvaluationFixture;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
@@ -69,7 +70,7 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private SystemDesignProceedLock proceedLock;
     @Autowired
@@ -157,7 +158,7 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         MockHttpSession session = loginSession(member);
 
         // when & then
@@ -174,7 +175,7 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long failedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long expiredId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
         MockHttpSession session = loginSession(member);
 
@@ -210,7 +211,7 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         MockHttpSession session = loginSession(member);
 
         // when & then
@@ -251,7 +252,7 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         given(codeReviewBedrockClient.evaluateReview(any()))
                 .willThrow(new ExternalApiException("코드 리뷰 평가 호출에 실패했습니다."));
         List<Comment> resubmitted = List.of(new Comment(1, 30, 34, "두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요."),
@@ -411,6 +412,35 @@ class CodeReviewReviewControllerTest extends BaseControllerTest {
         awaitLockReleased(member);
         verify(codeReviewBedrockClient, timeout(1000).times(1)).evaluateReview(any());
         assertThat(readTokenCount(member)).isZero();
+    }
+
+    // 새 시도의 LLM_PENDING을 쓰다 Redis 응답을 잃으면(값은 들어갔다) 제출은 503이고 아무것도 남기지 않는다. 준비 트랜잭션이 롤백되면서
+    // 들어간 그 시도의 값을 지우고, 진행 락도 푼다. 그래서 다시 내면 처음부터 받는다(문서의 "Redis 장애 때 503, 아무것도 저장하지 않는다").
+    @Test
+    void 새_시도의_LLM_PENDING을_쓰다_Redis_응답을_잃으면_503이고_제출본과_평가_상태를_남기지_않는다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        stateTestSupport.loseResponseOnWrite(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+
+        // when & then
+        mockMvc.perform(post(REVIEW_URL, interviewId)
+                        .session(loginSession(member))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reviewJson(CodeReviewInterviewTestSupport.REVIEW_COMMENTS,
+                                CodeReviewInterviewTestSupport.REVIEW_SUMMARY)))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.message").value("일시적인 문제로 요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요."));
+        assertAll(
+                () -> assertThat(codeReviewInterviewRepository.findByInterviewId(interviewId).orElseThrow()
+                        .isReviewSubmitted()).isFalse(),
+                () -> assertThat(commentRepository.findByCodeReviewInterviewOrderByStartLineAscCommentNoAsc(
+                        codeReviewInterviewRepository.findByInterviewId(interviewId).orElseThrow())).isEmpty(),
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, CodeReviewProceedStateStore.REVIEW_STEP))
+                        .isNull(),
+                () -> assertThat(redisService.get(lockKey(member), String.class)).isEmpty(),
+                () -> verify(codeReviewBedrockClient, never()).evaluateReview(any())
+        );
     }
 
     @Test

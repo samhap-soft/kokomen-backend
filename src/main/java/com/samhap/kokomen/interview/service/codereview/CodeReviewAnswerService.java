@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,6 +46,10 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 꼬리질문 답변의 검사·준비·저장과 답변 결과 조회. LLM 호출은 준비와 저장 사이(트랜잭션 밖)에서 워커가 한다. 답변은 채점에 성공한 뒤에만
  * 저장하고(프론트가 초안을 들고 있다) 토큰도 그때 1개 차감한다. 실패한 제출에는 차감이 없으므로 돌려줄 토큰도 없다(시스템 설계와 같다).
+ *
+ * <p>준비와 저장은 같은 code_review_interview 행을 먼저 잠가 차례로 돈다. 준비는 잠금 안에서 새 시도의 LLM_PENDING을 쓰고, 저장은 잠금
+ * 안에서 자기 시도가 지금 시도인지 본다(저장·차감 직전에 한 번 더). 진행 락과 채점 상태가 TTL로 풀린 뒤 같은 질문에 고친 답을 다시
+ * 냈으면 앞 시도의 답은 저장하지 않는다. 앞 시도의 저장이 먼저 커밋됐으면 다시 낸 답은 그것을 보고 409로 끝난다.
  */
 @RequiredArgsConstructor
 @Service
@@ -77,17 +82,25 @@ public class CodeReviewAnswerService {
     }
 
     /**
-     * 진행 락 안에서 {@link #precheck}의 검사를 최신 상태로 다시 하고, 채점 입력을 값만으로 만든다(트랜잭션 밖에서 LLM을 불러도 지연
-     * 로딩이 일어나지 않는다). 리뷰 결과(핵심 포인트별 찾음/놓침, 판정을 붙인 코멘트, 총평)와 지난 턴, 이번 답변을 담는다. 지난 답변의
-     * 등급은 넣지 않는다(답변마다 독립으로 채점한다). 아무것도 저장하지 않는다.
+     * 진행 락 안에서 면접 행을 잠그고 {@link #precheck}의 검사를 최신 상태로 다시 한 뒤, 새 시도의 LLM_PENDING을 쓰고 채점 입력을 값만으로
+     * 만든다(트랜잭션 밖에서 LLM을 불러도 지연 로딩이 일어나지 않는다). 리뷰 결과(핵심 포인트별 찾음/놓침, 판정을 붙인 코멘트, 총평)와 지난
+     * 턴, 이번 답변을 담는다. 지난 답변의 등급은 넣지 않는다(답변마다 독립으로 채점한다). DB에는 아무것도 저장하지 않는다. 준비가 커밋되지
+     * 않으면 새 시도의 LLM_PENDING을 지운다.
+     *
+     * <p>잠그지 않고 읽으면, 앞 시도의 저장이 커밋되기 직전에 같은 질문을 지금 질문으로 읽어 다시 낸 답도 받게 된다. 그러면 앞 시도의 답이
+     * 저장되고 받은 답은 채점 뒤에 버려진다.
      *
      * @param content 검사를 마친 답변(받은 그대로)
+     * @return 채점 입력과 이 제출의 시도 id
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public AnswerDraft prepare(Long interviewId, Long memberId, Integer questionOrder, String content) {
-        CodeReviewInterview codeReviewInterview = codeReviewInterviewService.readOwnedInterview(interviewId, memberId);
+        CodeReviewInterview codeReviewInterview =
+                codeReviewInterviewService.readOwnedInterviewForUpdate(interviewId, memberId);
         CodeReviewDialogue dialogue = codeReviewInterviewService.readDialogue(codeReviewInterview);
         CodeReviewQuestion question = readAnswerableQuestion(codeReviewInterview, dialogue, questionOrder);
+        String attemptId = UUID.randomUUID().toString();
+        stateStore.markPendingInTransaction(interviewId, question.getQuestionOrder(), attemptId);
         CodeReviewProblemContext problem = CodeReviewProblemContext.of(codeReviewInterview.getProblem(),
                 corePointRepository.findByProblemOrderByPointNoAsc(codeReviewInterview.getProblem()));
         List<CodeReviewTurn> previousTurns = dialogue.answeredQuestions().stream()
@@ -97,7 +110,7 @@ public class CodeReviewAnswerService {
         CodeReviewAnswerCommand command = new CodeReviewAnswerCommand(interviewId, problem,
                 readReviewContext(codeReviewInterview), previousTurns,
                 new CodeReviewTurn(question.getQuestionOrder(), question.getContent(), content));
-        return new AnswerDraft(interviewId, memberId, question.getQuestionOrder(), content, command);
+        return new AnswerDraft(interviewId, memberId, question.getQuestionOrder(), attemptId, content, command);
     }
 
     // 핵심 포인트는 번호 순서, 코멘트는 리뷰 평가 입력과 같은 번호 순서다.
@@ -117,11 +130,12 @@ public class CodeReviewAnswerService {
     }
 
     /**
-     * 1·2번째 답변과 다음 꼬리질문을 저장하고 토큰 1개를 차감한다. 준비한 뒤 LLM을 부르는 동안 상태가 바뀌었을 수 있어 답할 수 있는지 다시
-     * 본다(진행 락이 다른 제출을 막지만 락은 TTL로 풀릴 수 있다). 답변 → 다음 질문 → flush → 차감 순서라, 어디서 실패하든 모두 롤백되고
-     * 토큰은 그대로다.
+     * 1·2번째 답변과 다음 꼬리질문을 저장하고 토큰 1개를 차감한다. 준비한 뒤 LLM을 부르는 동안 상태가 바뀌었을 수 있다(진행 락이 다른
+     * 제출을 막지만 락은 TTL로 풀릴 수 있다). 그래서 면접 행을 잠근 뒤 이 시도가 지금 시도인지 보고, 답할 수 있는지 다시 본다. 답변 → 다음
+     * 질문 → 지금 시도인지 한 번 더 → flush → 차감 순서라, 어디서 실패하든 모두 롤백되고 토큰은 그대로다.
      *
-     * @throws ConflictException 그 사이에 같은 질문의 답이 저장됐으면 409 {@code 지금 질문이 아니에요.}
+     * @throws CodeReviewStaleEvaluationException 지금 시도가 아니다(같은 질문에 다시 낸 답이 있거나 채점 상태가 사라졌다)
+     * @throws ConflictException                  그 사이에 같은 질문의 답이 저장됐으면 409 {@code 지금 질문이 아니에요.}
      */
     @Transactional
     public void saveAnswer(AnswerDraft draft, CodeReviewAnswerEvaluation evaluation) {
@@ -130,29 +144,35 @@ public class CodeReviewAnswerService {
                     + draft.questionOrder());
         }
         CodeReviewInterview codeReviewInterview =
-                codeReviewInterviewService.readOwnedInterview(draft.interviewId(), draft.memberId());
+                codeReviewInterviewService.readOwnedInterviewForUpdate(draft.interviewId(), draft.memberId());
+        verifyCurrentAttempt(draft);
         CodeReviewQuestion question = readCurrentQuestion(codeReviewInterview,
                 codeReviewInterviewService.readDialogue(codeReviewInterview), draft.questionOrder());
         answerRepository.save(new CodeReviewAnswer(question, draft.content(), evaluation.rank(),
                 evaluation.feedback()));
         questionRepository.save(new CodeReviewQuestion(codeReviewInterview, question.getQuestionOrder() + 1,
                 evaluation.nextQuestion()));
+        verifyCurrentAttempt(draft);
         chargeToken(draft.memberId());
     }
 
     /**
      * 마지막 답변을 저장하고 면접을 끝낸 뒤 토큰 1개를 차감한다. 리포트 점수(핵심 포인트 발견률과 등급 4개), 종합 피드백, 등급 점수 합을
-     * 같은 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 회원 점수는 차감 뒤에 더하고, 그 뒤에는 아무것도
-     * 하지 않는다(SystemDesignAnswerService와 같은 순서).
+     * 같은 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 면접 행을 잠근 뒤 지금 시도인지 보고(차감 직전에 한 번
+     * 더), 회원은 그 뒤에 읽는다(잠금이 트랜잭션의 첫 읽기여야 한다). 회원 점수는 차감 뒤에 더하고, 그 뒤에는 아무것도 하지 않는다
+     * (SystemDesignAnswerService와 같은 순서).
+     *
+     * @throws CodeReviewStaleEvaluationException 지금 시도가 아니다(같은 질문에 다시 낸 답이 있거나 채점 상태가 사라졌다)
      */
     @Transactional
     public void saveLastAnswer(AnswerDraft draft, CodeReviewEndEvaluation evaluation) {
         if (!draft.isLast()) {
             throw new IllegalArgumentException("마지막 답변이 아닙니다. questionOrder: " + draft.questionOrder());
         }
-        Member member = memberService.readById(draft.memberId());
         CodeReviewInterview codeReviewInterview =
-                codeReviewInterviewService.readOwnedInterview(draft.interviewId(), draft.memberId());
+                codeReviewInterviewService.readOwnedInterviewForUpdate(draft.interviewId(), draft.memberId());
+        verifyCurrentAttempt(draft);
+        Member member = memberService.readById(draft.memberId());
         CodeReviewDialogue dialogue = codeReviewInterviewService.readDialogue(codeReviewInterview);
         CodeReviewQuestion question = readCurrentQuestion(codeReviewInterview, dialogue, draft.questionOrder());
         answerRepository.save(new CodeReviewAnswer(question, draft.content(), evaluation.rank(),
@@ -168,6 +188,7 @@ public class CodeReviewAnswerService {
                 .mapToInt(AnswerRank::getScore)
                 .sum();
         codeReviewInterview.getInterview().evaluate(evaluation.totalFeedback(), totalScore);
+        verifyCurrentAttempt(draft);
         chargeToken(draft.memberId());
         // 회원 UPDATE가 차감 전 flush에 들어가지 않도록 점수는 차감 뒤에 더한다. 이유는 chargeToken에 적었다.
         member.addScore(totalScore);
@@ -188,11 +209,16 @@ public class CodeReviewAnswerService {
      * 실행해 저장에 실패한 답변에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 답변도 함께 롤백된다.
      *
      * <p>이 flush에 회원 UPDATE가 들어가면 안 된다. 토큰 구매가 토큰 락을 쥔 채 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰
-     * 락을 기다리면 서로를 기다리다 차감이 실패한다(SystemDesignAnswerService와 같은 순서).
+     * 락을 기다리면 서로를 기다리다 차감이 실패한다(SystemDesignAnswerService와 같은 순서). 트랜잭션 처음에 잡은 code_review_interview 행
+     * 잠금은 토큰 쪽이 기다리지 않는 행이라, 쥔 채 토큰 락을 기다려도 이 순서와 엇갈리지 않는다.
      */
     private void chargeToken(Long memberId) {
         entityManager.flush();
         tokenFacadeService.useTokens(memberId, InterviewMode.ANSWER_TOKEN_COST);
+    }
+
+    private void verifyCurrentAttempt(AnswerDraft draft) {
+        stateStore.verifyCurrentAttempt(draft.interviewId(), draft.questionOrder(), draft.attemptId());
     }
 
     // 지금 질문인지 보고 채점 중인 답변이 있으면 409다. 채점에 실패했거나 기록이 사라진 답변은 다시 낼 수 있다.
@@ -258,13 +284,14 @@ public class CodeReviewAnswerService {
     }
 
     /**
-     * 락 안에서 준비한 답변. content는 받은 그대로의 답변이고 questionOrder는 답하는 질문의 순번이다. command에는 핵심 포인트가 들어
-     * 있으므로 toString은 식별 값만 남긴다.
+     * 락 안에서 준비한 답변. content는 받은 그대로의 답변이고 questionOrder는 답하는 질문의 순번이다. attemptId는 이 제출의 시도 id로,
+     * 채점을 저장하거나 실패를 기록하기 전에 지금 시도인지 볼 때 쓴다. command에는 핵심 포인트가 들어 있으므로 toString은 식별 값만 남긴다.
      */
     public record AnswerDraft(
             Long interviewId,
             Long memberId,
             int questionOrder,
+            String attemptId,
             String content,
             CodeReviewAnswerCommand command
     ) {
@@ -276,7 +303,7 @@ public class CodeReviewAnswerService {
         @Override
         public String toString() {
             return "AnswerDraft[interviewId=" + interviewId + ", memberId=" + memberId + ", questionOrder="
-                    + questionOrder + "]";
+                    + questionOrder + ", attemptId=" + attemptId + "]";
         }
     }
 }

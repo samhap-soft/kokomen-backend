@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.BDDMockito.willAnswer;
 import static org.mockito.BDDMockito.willThrow;
 
 import com.samhap.kokomen.answer.domain.AnswerRank;
@@ -15,8 +16,12 @@ import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.exception.ServiceUnavailableException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewEvaluationFixture;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport.Pause;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewSeedProblem;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.interview.domain.InterviewState;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewComment;
@@ -30,6 +35,7 @@ import com.samhap.kokomen.interview.repository.codereview.CodeReviewCorePointRes
 import com.samhap.kokomen.interview.repository.codereview.CodeReviewInterviewRepository;
 import com.samhap.kokomen.interview.repository.codereview.CodeReviewQuestionRepository;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.ReviewDraft;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepCompletedResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepResultResponse;
 import com.samhap.kokomen.interview.tool.CodeReviewProblemContext;
@@ -41,21 +47,43 @@ import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class CodeReviewReviewServiceTest extends BaseTest {
 
     private static final CodeReviewSubmission SUBMISSION = new CodeReviewSubmission(
             CodeReviewInterviewTestSupport.REVIEW_COMMENTS, CodeReviewInterviewTestSupport.REVIEW_SUMMARY);
+    private static final CodeReviewSubmission RESUBMISSION = new CodeReviewSubmission(List.of(
+            new Comment(1, 30, 34, "두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요.")), "다시 낸 총평");
+    private static final int REVIEW_STEP = CodeReviewProceedStateStore.REVIEW_STEP;
+    // MySQL이 정규화한 SQL(DIGEST_TEXT). 별칭을 쓰는 DELETE 모양도 잡도록 넓게 본다.
+    private static final String COMMENT_DELETE_DIGEST = "DELETE %code_review_comment%";
 
     @Autowired
     private CodeReviewReviewService reviewService;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewInterviewService codeReviewInterviewService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
+    @Autowired
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
@@ -82,7 +110,7 @@ class CodeReviewReviewServiceTest extends BaseTest {
         Member member = saveMember(1);
         Long writingId = interviewTestSupport.saveInterview(member).getInterview().getId();
         Long failedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long expiredId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
 
         // when & then
@@ -100,9 +128,9 @@ class CodeReviewReviewServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long pendingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(pendingId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(pendingId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long justCompletedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markCompleted(justCompletedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markCompleted(justCompletedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long evaluatedId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
         Long finishedId = interviewTestSupport.saveFinished(member).getInterview().getId();
 
@@ -112,6 +140,12 @@ class CodeReviewReviewServiceTest extends BaseTest {
                     .isInstanceOf(ConflictException.class)
                     .hasMessage("이미 리뷰를 제출했어요.");
         }
+        // 락 안의 준비도 같은 검사로 거절하고, 평가 중인 시도의 LLM_PENDING을 건드리지 않는다.
+        assertThatThrownBy(() -> reviewService.prepare(pendingId, member.getId(), SUBMISSION))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("이미 리뷰를 제출했어요.");
+        assertThat(stateTestSupport.readRawValue(pendingId, REVIEW_STEP))
+                .isEqualTo("LLM_PENDING:" + CodeReviewProceedStateTestSupport.ATTEMPT_ID);
     }
 
     @Test
@@ -181,7 +215,7 @@ class CodeReviewReviewServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         CodeReviewSubmission resubmission = new CodeReviewSubmission(List.of(
                 new Comment(1, 30, 34, "두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요."),
                 new Comment(2, 10, 10, "빈 줄이에요.")), "");
@@ -197,6 +231,83 @@ class CodeReviewReviewServiceTest extends BaseTest {
                         .containsExactly(tuple(2, 10, "빈 줄이에요."),
                                 tuple(1, 30, "두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요.")),
                 () -> assertThat(reloadInterview(interviewId).getReviewSummary()).isEmpty()
+        );
+    }
+
+    // 첫 제출에는 지울 코멘트가 없다. 그때도 DELETE를 보내면 MySQL(REPEATABLE READ)이 빈 인덱스 구간에 갭 락을 걸어, 같은 구간에
+    // 첫 코멘트를 넣는 다른 면접과 교착할 수 있다(교차 리뷰 #5). 앞 리뷰가 있을 때만 지운다.
+    @Test
+    void 첫_리뷰_제출은_코멘트를_지우는_DELETE를_보내지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long firstId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        Long retriedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        stateTestSupport.markFailed(retriedId, REVIEW_STEP);
+
+        // when
+        long firstDeletes = countCommentDeletes(() -> reviewService.prepare(firstId, member.getId(), SUBMISSION));
+        long retriedDeletes = countCommentDeletes(
+                () -> reviewService.prepare(retriedId, member.getId(), RESUBMISSION));
+
+        // then
+        assertAll(
+                () -> assertThat(firstDeletes).isZero(),
+                () -> assertThat(retriedDeletes).isOne(),
+                () -> assertThat(reloadComments(firstId)).hasSize(5),
+                () -> assertThat(reloadComments(retriedId)).extracting(CodeReviewComment::getBody)
+                        .containsExactly("두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요.")
+        );
+    }
+
+    // 새 제출본이 커밋돼 보이는 순간에는 이미 새 시도의 LLM_PENDING이다. 그사이 면접 조회와 폴링이 앞 시도의 LLM_FAILED나 빈 기록
+    // (제출본이 있으면 실패로 읽는다)을 보지 않는다(교차 리뷰 #8). 준비 트랜잭션이 커밋한 직후 다른 스레드에서 두 조회를 부른다.
+    @Test
+    void 리뷰_제출본이_커밋되는_순간에는_이미_새_시도의_LLM_PENDING이다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long firstId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        Long retriedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        stateTestSupport.markFailed(retriedId, REVIEW_STEP);
+        AtomicReference<List<String>> firstAtCommit = probeRightAfterCommit(firstId, member);
+        AtomicReference<List<String>> retriedAtCommit = probeRightAfterCommit(retriedId, member);
+
+        // when
+        ReviewDraft first = reviewService.prepare(firstId, member.getId(), SUBMISSION);
+        ReviewDraft retried = reviewService.prepare(retriedId, member.getId(), RESUBMISSION);
+
+        // then
+        assertAll(
+                () -> assertThat(firstAtCommit.get()).containsExactly(
+                        CodeReviewInterviewTestSupport.REVIEW_SUMMARY, "LLM_PENDING", "LLM_PENDING"),
+                () -> assertThat(retriedAtCommit.get()).containsExactly("다시 낸 총평", "LLM_PENDING", "LLM_PENDING"),
+                () -> assertThat(stateTestSupport.readRawValue(firstId, REVIEW_STEP))
+                        .isEqualTo("LLM_PENDING:" + first.attemptId()),
+                () -> assertThat(stateTestSupport.readRawValue(retriedId, REVIEW_STEP))
+                        .isEqualTo("LLM_PENDING:" + retried.attemptId())
+        );
+    }
+
+    // 준비가 실패하면(여기서는 코멘트 저장이 유니크 제약에 걸린다) 새 시도의 LLM_PENDING을 지운다. 그 값이 덮은 앞 시도의 LLM_FAILED도
+    // 되살리지 않는다. 제출본은 앞 것 그대로라 폴링은 다시 낼 수 있는 실패(기록 없음)로 본다.
+    @Test
+    void 리뷰_제출_준비가_실패하면_새_시도의_LLM_PENDING을_지우고_앞_제출본은_그대로다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        stateTestSupport.markFailed(interviewId, REVIEW_STEP);
+        CodeReviewSubmission duplicatedCommentNo = new CodeReviewSubmission(List.of(
+                new Comment(1, 30, 34, "두 요청이 동시에 재고 검사를 통과하면 초과 판매돼요."),
+                new Comment(1, 41, 45, "쿠폰 소유자를 확인하지 않아요.")), "다시 낸 총평");
+
+        // when & then
+        assertThatThrownBy(() -> reviewService.prepare(interviewId, member.getId(), duplicatedCommentNo))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertAll(
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, REVIEW_STEP)).isNull(),
+                () -> assertThat(reloadInterview(interviewId).getReviewSummary())
+                        .isEqualTo(CodeReviewInterviewTestSupport.REVIEW_SUMMARY),
+                () -> assertThat(reloadComments(interviewId)).hasSize(5),
+                () -> assertThat(proceedState(interviewId, member)).isEqualTo(InterviewProceedState.LLM_FAILED)
         );
     }
 
@@ -259,14 +370,15 @@ class CodeReviewReviewServiceTest extends BaseTest {
         );
     }
 
-    // 진행 락이 TTL로 풀린 사이에 다른 리뷰를 다시 냈으면, 앞 평가는 지금 제출본과 맞지 않으므로 저장하지 않는다.
+    // 시도 id로 거르지 못한 앞 평가도(Redis 장애 조치로 새 시도의 기록을 잃어 앞 시도가 지금 시도로 보이는 경우) 저장된 제출본과 맞지
+    // 않으면 저장하지 않는다.
     @Test
     void 평가한_제출본과_저장된_제출본의_코멘트가_다르면_저장하지_않는다() {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
         ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
-        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+        resubmitAndKeepOldAttemptCurrent(draft, member, new CodeReviewSubmission(
                 List.of(new Comment(1, 1, 1, "다시 낸 리뷰")), "다시 낸 총평"));
 
         // when & then
@@ -283,7 +395,7 @@ class CodeReviewReviewServiceTest extends BaseTest {
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
         ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
-        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+        resubmitAndKeepOldAttemptCurrent(draft, member, new CodeReviewSubmission(
                 renumberByStartLine(CodeReviewInterviewTestSupport.REVIEW_COMMENTS),
                 CodeReviewInterviewTestSupport.REVIEW_SUMMARY));
 
@@ -306,7 +418,7 @@ class CodeReviewReviewServiceTest extends BaseTest {
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
         ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
-        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+        resubmitAndKeepOldAttemptCurrent(draft, member, new CodeReviewSubmission(
                 CodeReviewInterviewTestSupport.REVIEW_COMMENTS, "다시 낸 총평"));
 
         // when & then
@@ -318,23 +430,79 @@ class CodeReviewReviewServiceTest extends BaseTest {
         );
     }
 
-    // 글과 순서가 그대로인 제출본이면 앞 평가가 그 제출본의 평가이므로 저장한다.
+    // 진행 락과 평가 상태가 TTL로 풀린 뒤 다시 냈으면, 글과 순서가 같은 제출본이어도 앞 시도는 지금 시도가 아니다. 앞 시도의 평가는
+    // 저장·차감하지 않고 지금 시도의 평가만 저장한다(교차 리뷰 #2).
     @Test
-    void 같은_제출본을_같은_순서로_다시_냈으면_앞_평가를_저장한다() {
+    void 같은_제출본을_다시_냈어도_앞_시도의_평가는_저장하지_않고_지금_시도의_평가를_저장한다() {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
-        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
-        reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        ReviewDraft stale = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        stateTestSupport.expire(interviewId, REVIEW_STEP);
+        ReviewDraft current = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
 
-        // when
-        reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review());
-
-        // then
+        // when & then
+        assertThatThrownBy(() -> reviewService.saveEvaluation(stale, CodeReviewEvaluationFixture.review()))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(reloadComments(interviewId)).noneMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+        reviewService.saveEvaluation(current, CodeReviewEvaluationFixture.review());
         assertAll(
                 () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
                 () -> assertThat(reloadComments(interviewId)).allMatch(CodeReviewComment::isEvaluated),
                 () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    // 진행 락과 평가 상태가 TTL로 풀린 뒤 다시 낸 리뷰가 앞 평가의 커밋 직전에 리뷰를 읽으면, 평가가 끝난 코멘트를 지우고 평가 전
+    // 코멘트로 바꾼다(교차 리뷰 #3). 다시 낸 리뷰의 준비가 code_review_interview 행을 잠가 읽으므로, 앞 평가가 커밋할 때까지 기다렸다가
+    // 평가가 끝난 리뷰를 보고 409로 끝난다. 앞 평가는 두 번의 시도 확인을 마친 뒤 토큰 차감 직전(flush 뒤)에 세운다. 이때 앞 평가는
+    // 자기 쓰기로도 그 행을 쥐고 있어, 이 테스트는 준비 쪽 잠금을 고정한다. 저장 쪽 잠금은 아래 테스트가 고정한다.
+    @Test
+    void 평가_저장이_커밋되기_전에_다시_낸_리뷰는_커밋을_기다리고_평가가_끝난_리뷰를_바꾸지_않는다() throws Exception {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        Pause pause = raceTestSupport.pauseTokenCharge(member.getId());
+        CountDownLatch resubmissionRead = raceTestSupport.signalStateRead(interviewId, REVIEW_STEP);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        ExecutorService resubmitter = CodeReviewRaceTestSupport.newResubmissionExecutor();
+
+        try {
+            // when
+            Future<?> evaluation = worker.submit(
+                    () -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()));
+            assertThat(pause.awaitPaused()).isTrue();
+            stateTestSupport.expire(interviewId, REVIEW_STEP);
+            Future<ReviewDraft> resubmission = resubmitter.submit(
+                    () -> reviewService.prepare(interviewId, member.getId(), RESUBMISSION));
+            raceTestSupport.awaitReadOrRowLockWait(resubmissionRead);
+            pause.release();
+
+            // then
+            evaluation.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> resubmission.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(),
+                    TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ConflictException.class)
+                    .hasRootCauseMessage("이미 리뷰를 제출했어요.");
+        } finally {
+            pause.release();
+            worker.shutdown();
+            resubmitter.shutdown();
+        }
+        CodeReviewInterview reloaded = reloadInterview(interviewId);
+        assertAll(
+                () -> assertThat(reloaded.getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
+                () -> assertThat(reloaded.getReviewSummary()).isEqualTo(CodeReviewInterviewTestSupport.REVIEW_SUMMARY),
+                () -> assertThat(reloadComments(interviewId)).hasSize(5).allMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(corePointResultRepository.findByCodeReviewInterview(reloaded)).hasSize(3),
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reloaded))
+                        .hasSize(1),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
         );
     }
 
@@ -350,6 +518,69 @@ class CodeReviewReviewServiceTest extends BaseTest {
         assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(readTokenCount(member)).isEqualTo(1);
+    }
+
+    // 평가 저장도 처음부터 면접 행을 잠근다. 잠그지 않으면 행을 처음 잠그는 것이 외래 키 확인의 공유 잠금이고, 그 뒤 단계 UPDATE가 배타
+    // 잠금으로 올려야 해 그 행을 기다리는 다시 낸 리뷰와 서로 기다릴 수 있다. 앞 평가를 행 잠금 직후(첫 시도 확인 전, 아무것도 쓰기 전)에
+    // 세우면 다시 낸 리뷰는 그 잠금을 기다리고, 앞 평가가 커밋한 뒤 평가가 끝난 리뷰를 보고 409다(교차 리뷰 #3).
+    @Test
+    void 평가_저장은_처음부터_면접_행을_잠가_다시_낸_리뷰가_기다린다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        Pause pause = raceTestSupport.pauseFirstStateRead(interviewId, REVIEW_STEP);
+        ExecutorService worker = CodeReviewRaceTestSupport.newWorkerExecutor();
+        ExecutorService resubmitter = CodeReviewRaceTestSupport.newResubmissionExecutor();
+
+        try {
+            // when
+            Future<?> evaluation = worker.submit(
+                    () -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()));
+            assertThat(pause.awaitPaused()).isTrue();
+            Future<ReviewDraft> resubmission = resubmitter.submit(
+                    () -> reviewService.prepare(interviewId, member.getId(), RESUBMISSION));
+            raceTestSupport.awaitDoneOrRowLockWait(resubmission);
+
+            // then
+            assertThat(resubmission.isDone()).isFalse();
+            pause.release();
+            evaluation.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> resubmission.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(),
+                    TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ConflictException.class)
+                    .hasRootCauseMessage("이미 리뷰를 제출했어요.");
+        } finally {
+            pause.release();
+            worker.shutdown();
+            resubmitter.shutdown();
+        }
+        assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP);
+    }
+
+    // 지금 시도인지는 행 잠금 직후와 차감 직전에 두 번 본다. 그 사이 평가 상태가 TTL로 사라졌으면(폴링은 이미 실패로 보여 다시 내게 했다)
+    // 차감 직전 확인에서 낡은 시도로 보고 저장·차감하지 않는다(교차 리뷰 #2 "저장 직전에 다시 확인").
+    @Test
+    void 평가를_저장하는_사이_평가_상태가_사라지면_차감_직전_확인에서_저장하지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        raceTestSupport.beforeStateRead(interviewId, REVIEW_STEP, 2,
+                () -> stateTestSupport.expire(interviewId, REVIEW_STEP));
+
+        // when & then
+        assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        CodeReviewInterview reloaded = reloadInterview(interviewId);
+        assertAll(
+                () -> assertThat(reloaded.getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(reloadComments(interviewId)).noneMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(corePointResultRepository.findByCodeReviewInterview(reloaded)).isEmpty(),
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reloaded))
+                        .isEmpty(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
     }
 
     @Test
@@ -369,11 +600,11 @@ class CodeReviewReviewServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long pendingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(pendingId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(pendingId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long justCompletedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markCompleted(justCompletedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markCompleted(justCompletedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long failedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long expiredId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
 
         // when & then
@@ -391,7 +622,7 @@ class CodeReviewReviewServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long evaluatedId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(evaluatedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(evaluatedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long finishedId = interviewTestSupport.saveFinished(member).getInterview().getId();
 
         // when
@@ -422,6 +653,59 @@ class CodeReviewReviewServiceTest extends BaseTest {
 
     private InterviewProceedState proceedState(Long interviewId, Member member) {
         return reviewService.findReviewResult(interviewId, member.getId()).proceedState();
+    }
+
+    // 앞 시도의 평가 상태가 TTL로 사라진 뒤 다시 내고, 앞 시도의 LLM_PENDING을 되살린다. Redis 장애 조치로 새 시도의 기록을 잃은 경우다.
+    private void resubmitAndKeepOldAttemptCurrent(ReviewDraft draft, Member member, CodeReviewSubmission resubmission) {
+        stateTestSupport.expire(draft.interviewId(), REVIEW_STEP);
+        reviewService.prepare(draft.interviewId(), member.getId(), resubmission);
+        stateTestSupport.markPending(draft.interviewId(), REVIEW_STEP, draft.attemptId());
+    }
+
+    private long countCommentDeletes(Runnable action) {
+        long before = performanceSchemaProbe.countStatements(COMMENT_DELETE_DIGEST);
+        action.run();
+        return performanceSchemaProbe.countStatements(COMMENT_DELETE_DIGEST) - before;
+    }
+
+    /**
+     * 이 면접의 준비 트랜잭션이 평가 상태를 처음 건드릴 때 커밋 직후 할 일을 건다. 커밋 직후 다른 스레드(새 트랜잭션)에서 면접 조회의
+     * 총평과 평가 상태, 리뷰 결과 폴링의 상태를 읽는다. 준비가 평가 상태를 건드리지 않으면 아무것도 읽지 않는다(null).
+     */
+    private AtomicReference<List<String>> probeRightAfterCommit(Long interviewId, Member member) {
+        AtomicReference<List<String>> seen = new AtomicReference<>();
+        Thread submitter = Thread.currentThread();
+        AtomicBoolean registered = new AtomicBoolean();
+        willAnswer(invocation -> {
+            if (Thread.currentThread() == submitter && TransactionSynchronizationManager.isSynchronizationActive()
+                    && registered.compareAndSet(false, true)) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        seen.set(callInAnotherThread(() -> {
+                            CodeReviewInterviewResponse interview =
+                                    codeReviewInterviewService.findInterview(interviewId, member.getId());
+                            return List.of(interview.review().summary(), interview.curAnswerProceedState(),
+                                    proceedState(interviewId, member).name());
+                        }));
+                    }
+                });
+            }
+            return invocation.callRealMethod();
+        }).given(redissonClient).getBucket(CodeReviewProceedStateStore.createKey(interviewId, REVIEW_STEP),
+                StringCodec.INSTANCE);
+        return seen;
+    }
+
+    private static <T> T callInAnotherThread(Callable<T> task) {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            return executor.submit(task).get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        } finally {
+            executor.shutdown();
+        }
     }
 
     private CodeReviewInterview reloadInterview(Long interviewId) {

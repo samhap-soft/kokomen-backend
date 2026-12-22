@@ -25,6 +25,7 @@ import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseControllerTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
@@ -32,7 +33,6 @@ import com.samhap.kokomen.interview.external.dto.response.CodeReviewAnswerEvalua
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewEndEvaluation;
 import com.samhap.kokomen.interview.repository.InterviewRepository;
 import com.samhap.kokomen.interview.service.InterviewProceedFacadeService;
-import com.samhap.kokomen.interview.service.codereview.CodeReviewProceedStateStore;
 import com.samhap.kokomen.interview.tool.CodeReviewAnswerCommand;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
@@ -60,7 +60,7 @@ class CodeReviewAnswerControllerTest extends BaseControllerTest {
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private InterviewRepository interviewRepository;
     @Autowired
@@ -170,9 +170,9 @@ class CodeReviewAnswerControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markPending(pendingId, 1);
+        stateTestSupport.markPending(pendingId, 1);
         Long failedId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markFailed(failedId, 1);
+        stateTestSupport.markFailed(failedId, 1);
         Long noneId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
         MockHttpSession session = loginSession(member);
 
@@ -220,7 +220,7 @@ class CodeReviewAnswerControllerTest extends BaseControllerTest {
         Long reviewingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
         Long followUpId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
         Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markPending(pendingId, 2);
+        stateTestSupport.markPending(pendingId, 2);
         MockHttpSession session = loginSession(member);
         String blankAnswer = answerJson(" ");
 
@@ -310,7 +310,7 @@ class CodeReviewAnswerControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(interviewId, 2);
+        stateTestSupport.markFailed(interviewId, 2);
         given(codeReviewBedrockClient.evaluateAnswer(any()))
                 .willThrow(new ExternalApiException("코드 리뷰 답변 채점 호출에 실패했습니다."));
         MockHttpSession session = loginSession(member);
@@ -345,6 +345,30 @@ class CodeReviewAnswerControllerTest extends BaseControllerTest {
                 .andExpect(status().isForbidden());
         mockMvc.perform(get(ANSWER_RESULT_URL, interviewId, 1).session(otherSession))
                 .andExpect(status().isForbidden());
+    }
+
+    // 답변도 같다. 새 시도의 LLM_PENDING을 쓰다 Redis 응답을 잃으면 503이고, 준비가 롤백되면서 들어간 그 시도의 값을 지우고 진행 락을 푼다.
+    // 지우지 않으면 5분 동안 그 질문에 다시 내지 못한다(409 이미 답변을 제출했어요).
+    @Test
+    void 새_시도의_LLM_PENDING을_쓰다_Redis_응답을_잃으면_503이고_채점_상태를_남기지_않는다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        stateTestSupport.loseResponseOnWrite(interviewId, 1);
+
+        // when & then
+        mockMvc.perform(post(SUBMIT_ANSWER_URL, interviewId, 1)
+                        .session(loginSession(member))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(answerJson(ANSWER)))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.message").value("일시적인 문제로 요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요."));
+        assertAll(
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, 1)).isNull(),
+                () -> assertThat(redisService.get(InterviewProceedFacadeService.createInterviewProceedLockKey(
+                        member.getId()), String.class)).isEmpty(),
+                () -> verify(codeReviewBedrockClient, never()).evaluateAnswer(any())
+        );
     }
 
     private static String answerJson(String answer) {

@@ -126,9 +126,8 @@ public class InterviewService {
                         InterviewSummaryResponse.createMine(interview,
                                 resolveDisplayQuestion(interview, systemDesignListItems, codeReviewListItems),
                                 countCurAnswers(interview, systemDesignListItems, codeReviewListItems),
-                                interviewViewCountService.findViewCount(interview),
-                                likedInterviewIds.contains(interview.getId()), countSubmittedAnswerMemos(interview),
-                                hasTempAnswerMemo(interview)))
+                                findViewCount(interview), likedInterviewIds.contains(interview.getId()),
+                                countSubmittedAnswerMemos(interview), hasTempAnswerMemo(interview)))
                 .toList();
     }
 
@@ -162,12 +161,27 @@ public class InterviewService {
         return qurQuestionCount;
     }
 
+    // 코드 리뷰 면접은 다른 회원이 결과를 볼 수 없어(기존 결과 조회가 거절한다) 조회수가 늘지 않는다. Redis를 보지 않고 면접 행의 값을 쓴다.
+    private Long findViewCount(Interview interview) {
+        if (interview.isCodeReview()) {
+            return interview.getViewCount();
+        }
+        return interviewViewCountService.findViewCount(interview);
+    }
+
+    // 코드 리뷰 면접에는 답변 메모가 없다(메모는 기존 면접의 answer 행에 붙는다). 메모 쿼리를 보내지 않는다.
     private int countSubmittedAnswerMemos(Interview interview) {
+        if (interview.isCodeReview()) {
+            return 0;
+        }
         return Math.toIntExact(answerMemoRepository.countByAnswerQuestionInterviewAndAnswerMemoState(interview,
                 AnswerMemoState.SUBMITTED));
     }
 
     private Boolean hasTempAnswerMemo(Interview interview) {
+        if (interview.isCodeReview()) {
+            return false;
+        }
         return answerMemoRepository.existsByAnswerQuestionInterviewAndAnswerMemoState(interview, AnswerMemoState.TEMP);
     }
 
@@ -187,7 +201,7 @@ public class InterviewService {
                 .collect(Collectors.toMap(Interview::getId,
                         interview -> resolveDisplayQuestion(interview, systemDesignListItems, codeReviewListItems)));
         Map<Long, Long> viewCounts = finishedInterviews.stream()
-                .collect(Collectors.toMap(Interview::getId, interviewViewCountService::findViewCount));
+                .collect(Collectors.toMap(Interview::getId, this::findViewCount));
         Map<Long, Integer> submittedAnswerMemoCounts = finishedInterviews.stream()
                 .collect(Collectors.toMap(Interview::getId, this::countSubmittedAndPublicAnswerMemos));
         if (memberAuth.isAuthenticated()) {
@@ -266,6 +280,9 @@ public class InterviewService {
     }
 
     private int countSubmittedAndPublicAnswerMemos(Interview interview) {
+        if (interview.isCodeReview()) {
+            return 0;
+        }
         return Math.toIntExact(
                 answerMemoRepository.countByAnswerQuestionInterviewAndAnswerMemoStateAndAnswerMemoVisibility(
                         interview, AnswerMemoState.SUBMITTED, AnswerMemoVisibility.PUBLIC));

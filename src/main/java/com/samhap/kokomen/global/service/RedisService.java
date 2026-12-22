@@ -30,6 +30,12 @@ public class RedisService {
     private static final String RELEASE_LOCK_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then "
             + "return redis.call('del', KEYS[1]) "
             + "else return 0 end";
+    // 값이 기대한 값일 때만 새 값과 만료 시간(밀리초)으로 바꾼다. 이미 새 값이면 바꾼 것으로 본다. Redisson은 응답을 잃은 EVAL을 다시
+    // 보내므로, 첫 실행이 바꾼 뒤 다시 보낸 실행이 0을 돌려주지 않게 한다.
+    private static final String COMPARE_AND_SET_SCRIPT = "local current = redis.call('get', KEYS[1]) "
+            + "if current == ARGV[1] then redis.call('set', KEYS[1], ARGV[2], 'PX', ARGV[3]) return 1 end "
+            + "if current == ARGV[2] then return 1 end "
+            + "return 0";
 
     private final RedissonClient redissonClient;
 
@@ -62,6 +68,34 @@ public class RedisService {
                 RScript.Mode.READ_WRITE, RELEASE_LOCK_SCRIPT, RScript.ReturnType.INTEGER,
                 Collections.singletonList(lockKey), expectedValue
         );
+    }
+
+    /**
+     * 값이 expectedValue일 때만 newValue와 ttl로 바꾼다. 다른 요청이 바꿔 둔 값은 덮지 않는다.
+     *
+     * @return 바꿨거나 이미 newValue이면 true. 값이 다르거나 키가 없으면 false
+     */
+    public boolean compareAndSet(String key, String expectedValue, String newValue, Duration ttl) {
+        RScript rScript = redissonClient.getScript(StringCodec.INSTANCE);
+        Long result = rScript.eval(
+                RScript.Mode.READ_WRITE, COMPARE_AND_SET_SCRIPT, RScript.ReturnType.INTEGER,
+                Collections.singletonList(key), expectedValue, newValue, String.valueOf(ttl.toMillis())
+        );
+        return Long.valueOf(1).equals(result);
+    }
+
+    /**
+     * 값이 expectedValue일 때만 지운다(락 해제와 같은 스크립트).
+     *
+     * @return 지웠으면 true
+     */
+    public boolean compareAndDelete(String key, String expectedValue) {
+        RScript rScript = redissonClient.getScript(StringCodec.INSTANCE);
+        Long result = rScript.eval(
+                RScript.Mode.READ_WRITE, RELEASE_LOCK_SCRIPT, RScript.ReturnType.INTEGER,
+                Collections.singletonList(key), expectedValue
+        );
+        return Long.valueOf(1).equals(result);
     }
 
     public boolean setIfAbsent(String key, String value, Duration ttl) {

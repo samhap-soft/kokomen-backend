@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.samhap.kokomen.global.BaseControllerTest;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewMockContract;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewProceedStateStore;
 import com.samhap.kokomen.member.domain.Member;
@@ -63,7 +64,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private MemberRepository memberRepository;
     @Autowired
@@ -90,7 +91,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 리뷰_평가_중_면접_조회가_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         assertInterviewMatches("interview-review-pending", interviewId);
     }
@@ -99,7 +100,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     void 리뷰_평가_실패_면접_조회가_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveSubmittedReview(member, FAILED_REVIEW_SUMMARY).getInterview()
                 .getId();
-        stateStore.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         assertInterviewMatches("interview-review-failed", interviewId);
     }
@@ -114,7 +115,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 꼬리질문_답변_평가_중_면접_조회가_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markPending(interviewId, 1);
+        stateTestSupport.markPending(interviewId, 1);
 
         assertInterviewMatches("interview-follow-up-pending", interviewId);
     }
@@ -122,7 +123,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 꼬리질문_답변_평가_실패_면접_조회가_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(interviewId, 2);
+        stateTestSupport.markFailed(interviewId, 2);
 
         assertInterviewMatches("interview-follow-up-failed", interviewId);
     }
@@ -137,7 +138,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 리뷰_평가_중_폴링이_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         assertStepResultMatches("review-result-pending", REVIEW_URL, interviewId);
     }
@@ -146,7 +147,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     void 리뷰_평가_실패_폴링이_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveSubmittedReview(member, FAILED_REVIEW_SUMMARY).getInterview()
                 .getId();
-        stateStore.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         assertStepResultMatches("review-result-failed", REVIEW_URL, interviewId);
     }
@@ -161,7 +162,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 꼬리질문_답변_평가_중_폴링이_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markPending(interviewId, 1);
+        stateTestSupport.markPending(interviewId, 1);
 
         assertStepResultMatches("answer-result-pending", ANSWER_RESULT_URL, interviewId, 1);
     }
@@ -169,7 +170,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     @Test
     void 꼬리질문_답변_평가_실패_폴링이_목과_같다() throws Exception {
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(interviewId, 2);
+        stateTestSupport.markFailed(interviewId, 2);
 
         assertStepResultMatches("answer-result-failed", ANSWER_RESULT_URL, interviewId, 2);
     }

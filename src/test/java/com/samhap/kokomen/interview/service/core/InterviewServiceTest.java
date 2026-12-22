@@ -4,6 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.samhap.kokomen.answer.domain.Answer;
 import com.samhap.kokomen.answer.domain.AnswerMemoState;
@@ -27,6 +31,7 @@ import com.samhap.kokomen.global.fixture.interview.InterviewLikeFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignAnswerFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemTestSupport;
@@ -54,6 +59,7 @@ import com.samhap.kokomen.interview.repository.systemdesign.SystemDesignQuestion
 import com.samhap.kokomen.interview.service.dto.InterviewResultResponse;
 import com.samhap.kokomen.interview.service.dto.InterviewSummaryResponse;
 import com.samhap.kokomen.interview.service.dto.RootQuestionReferenceAnswer;
+import com.samhap.kokomen.interview.service.social.InterviewViewCountService;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
 import jakarta.persistence.EntityManagerFactory;
@@ -67,12 +73,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.redisson.client.codec.Codec;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.domain.Sort.Direction;
 
 class InterviewServiceTest extends BaseTest {
+
+    // MySQL이 정규화한 SQL(DIGEST_TEXT)에서 답변 메모 테이블을 읽은 문장
+    private static final String ANSWER_MEMO_DIGEST = "%`answer_memo`%";
 
     @Autowired
     private InterviewService interviewService;
@@ -106,6 +116,8 @@ class InterviewServiceTest extends BaseTest {
     private CodeReviewInterviewTestSupport codeReviewInterviewTestSupport;
     @Autowired
     private EntityManagerFactory entityManagerFactory;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
 
     @Test
     void 좋아요를_누르지_않은_인터뷰에_대해_좋아요를_취소하면_예외가_발생한다() {
@@ -1465,6 +1477,43 @@ class InterviewServiceTest extends BaseTest {
         assertAll(
                 () -> assertThat(myListSelectCount).isOne(),
                 () -> assertThat(memberListSelectCount).isOne()
+        );
+    }
+
+    // 코드 리뷰 면접에는 조회수(다른 회원의 결과 조회)도 답변 메모도 없다. 목록의 코드 리뷰 행은 조회수를 Redis에서 찾지 않고 메모 쿼리도
+    // 보내지 않는다(교차 리뷰 #9). 끝난 행은 조회수가 면접 행의 값(0)이고 메모는 0·없음이다. 진행 중인 행은 전과 같이 null이다.
+    @Test
+    void 목록의_코드_리뷰_행은_조회수_Redis와_답변_메모_쿼리_없이_빈_값을_준다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Member readerMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview inProgress = codeReviewInterviewTestSupport.saveEvaluatedReview(member, 1).getInterview();
+        Interview finished = codeReviewInterviewTestSupport.saveFinished(member).getInterview();
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+        long memoStatementsBefore = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST);
+
+        // when
+        List<InterviewSummaryResponse> mine = interviewService.findMyInterviews(new MemberAuth(member.getId()), null,
+                pageRequest);
+        InterviewSummaryResponses ofOtherMember = interviewService.findOtherMemberInterviews(member.getId(),
+                new MemberAuth(readerMember.getId()), pageRequest);
+
+        // then
+        long memoStatements = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST) - memoStatementsBefore;
+        assertAll(
+                () -> assertThat(memoStatements).isZero(),
+                () -> verify(redissonClient, never()).getBucket(
+                        startsWith(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX), any(Codec.class)),
+                () -> assertThat(mine)
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount,
+                                InterviewSummaryResponse::hasTempAnswerMemo)
+                        .containsExactly(tuple(finished.getId(), 0L, 0, false),
+                                tuple(inProgress.getId(), null, null, null)),
+                () -> assertThat(ofOtherMember.interviewSummaries())
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount)
+                        .containsExactly(tuple(finished.getId(), 0L, 0))
         );
     }
 

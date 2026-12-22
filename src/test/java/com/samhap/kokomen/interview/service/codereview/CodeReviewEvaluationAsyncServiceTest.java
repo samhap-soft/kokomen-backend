@@ -2,17 +2,29 @@ package com.samhap.kokomen.interview.service.codereview;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.willThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
+import com.samhap.kokomen.global.exception.RedisException;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewEvaluationFixture;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
@@ -40,6 +52,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.client.codec.StringCodec;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.task.TaskRejectedException;
@@ -66,6 +79,8 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     @Autowired
     private CodeReviewProceedStateStore stateStore;
     @Autowired
+    private CodeReviewProceedStateTestSupport stateTestSupport;
+    @Autowired
     private CodeReviewProceedFailureCounter failureCounter;
     @Autowired
     private SystemDesignProceedLock proceedLock;
@@ -83,15 +98,22 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     private RedisService redisService;
 
     private CodeReviewEvaluationAsyncService asyncService;
+    private Logger workerLogger;
+    private ListAppender<ILoggingEvent> workerLogs;
 
     @BeforeEach
     void setUp() {
         interviewTestSupport.saveOtherMemberRecords();
         asyncService = assemble(new CallerRunsTaskExecutor());
+        workerLogger = (Logger) LoggerFactory.getLogger(CodeReviewEvaluationAsyncService.class);
+        workerLogs = new ListAppender<>();
+        workerLogs.start();
+        workerLogger.addAppender(workerLogs);
     }
 
     @AfterEach
     void tearDown() {
+        workerLogger.detachAppender(workerLogs);
         MDC.clear();
     }
 
@@ -178,6 +200,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
         String lockValue = proceedLock.acquire(member.getId());
         ReviewDraft staleDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        stateTestSupport.expire(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
                 CodeReviewInterviewTestSupport.REVIEW_COMMENTS, "다시 낸 총평"));
         given(codeReviewBedrockClient.evaluateReview(any())).willReturn(CodeReviewEvaluationFixture.review());
@@ -195,16 +218,69 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         );
     }
 
+    // 앞 시도의 LLM 호출이 늦게 실패해도, 그사이 다시 낸 리뷰(지금 시도)의 평가 상태를 LLM_FAILED로 덮거나 그 실패 횟수를 늘리지 않는다.
+    // 폴링이 평가 중인 새 제출본을 실패로 보이게 된다(교차 리뷰 #4). 로그만 남긴다.
+    @Test
+    void 앞_시도의_리뷰_평가가_실패해도_지금_시도의_평가_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        ReviewDraft staleDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        stateTestSupport.expire(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        ReviewDraft currentDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        given(codeReviewBedrockClient.evaluateReview(any()))
+                .willThrow(new ExternalApiException("코드 리뷰 평가 호출에 실패했습니다."));
+
+        // when
+        asyncService.submitReview(staleDraft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, CodeReviewProceedStateStore.REVIEW_STEP))
+                        .isEqualTo("LLM_PENDING:" + currentDraft.attemptId()),
+                () -> assertThat(failCountExists(interviewId)).isFalse(),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(workerLogs.list).anySatisfy(event -> {
+                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                    assertThat(event.getFormattedMessage()).contains("지금 시도가 아니", "interviewId: " + interviewId);
+                })
+        );
+    }
+
+    @Test
+    void 앞_시도의_답변_채점이_실패해도_지금_시도의_채점_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        AnswerDraft staleDraft = answerService.prepare(interviewId, member.getId(), 2, "회원 id를 비교해요.");
+        stateTestSupport.expire(interviewId, 2);
+        AnswerDraft currentDraft = answerService.prepare(interviewId, member.getId(), 2, "고친 답변이에요.");
+        given(codeReviewBedrockClient.evaluateAnswer(any()))
+                .willThrow(new ExternalApiException("코드 리뷰 답변 채점 호출에 실패했습니다."));
+
+        // when
+        asyncService.submitAnswer(staleDraft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, 2))
+                        .isEqualTo("LLM_PENDING:" + currentDraft.attemptId()),
+                () -> assertThat(readFailCount(interviewId, 2)).isNull(),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(workerLogs.list).anySatisfy(event -> {
+                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                    assertThat(event.getFormattedMessage()).contains("지금 시도가 아니", "interviewId: " + interviewId);
+                })
+        );
+    }
+
     // 큐가 가득 차 실행기가 거절하면 워커가 돌지 않는다. 제출 스레드가 실패를 기록하고 락을 푼다(예외는 던지지 않는다).
     @Test
     void 실행기가_거절하면_LLM_FAILED를_남기고_락을_푼다() {
         // given
-        CodeReviewEvaluationAsyncService rejecting = assemble(new ThreadPoolTaskExecutor() {
-            @Override
-            public void execute(Runnable task) {
-                throw new TaskRejectedException("큐가 가득 찼어요.");
-            }
-        });
+        CodeReviewEvaluationAsyncService rejecting = assemble(rejectingExecutor());
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
         String lockValue = proceedLock.acquire(member.getId());
@@ -219,6 +295,32 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
                 () -> assertThat(readFailCount(interviewId)).isEqualTo("1"),
                 () -> assertThat(lockHeld(member)).isFalse(),
                 () -> verify(codeReviewBedrockClient, never()).evaluateReview(any())
+        );
+    }
+
+    // 실패를 기록하다 Redis가 실패하면 지금 시도인지 알 수 없어 실패 횟수를 세지 않는다. 예외를 던지지 않고 락을 푼다. 평가 상태는
+    // LLM_PENDING으로 남고 폴링은 TTL이 지나면 실패로 본다.
+    @Test
+    void 실패_기록이_Redis_오류로_실패하면_실패_횟수를_세지_않고_예외_없이_락을_푼다() {
+        // given
+        CodeReviewProceedStateStore failingStore = spy(stateStore);
+        willThrow(new RedisException("레디스 예외 발생")).given(failingStore).markFailed(anyLong(), anyInt(), anyString());
+        CodeReviewEvaluationAsyncService rejecting = assemble(rejectingExecutor(), failingStore);
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+
+        // when & then
+        assertThatCode(() -> rejecting.submitReview(draft, lockValue)).doesNotThrowAnyException();
+        assertAll(
+                () -> assertThat(failCountExists(interviewId)).isFalse(),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(readStateValue(interviewId)).isEqualTo("LLM_PENDING"),
+                () -> assertThat(workerLogs.list).anySatisfy(event -> {
+                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                    assertThat(event.getFormattedMessage()).contains("실패 상태 기록 실패", "interviewId: " + interviewId);
+                })
         );
     }
 
@@ -353,8 +455,23 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     }
 
     private CodeReviewEvaluationAsyncService assemble(ThreadPoolTaskExecutor executor) {
-        return new CodeReviewEvaluationAsyncService(reviewService, answerService, codeReviewBedrockClient, stateStore,
+        return assemble(executor, stateStore);
+    }
+
+    private CodeReviewEvaluationAsyncService assemble(ThreadPoolTaskExecutor executor,
+                                                      CodeReviewProceedStateStore store) {
+        return new CodeReviewEvaluationAsyncService(reviewService, answerService, codeReviewBedrockClient, store,
                 failureCounter, proceedLock, executor);
+    }
+
+    // 큐가 가득 찬 실행기
+    private static ThreadPoolTaskExecutor rejectingExecutor() {
+        return new ThreadPoolTaskExecutor() {
+            @Override
+            public void execute(Runnable task) {
+                throw new TaskRejectedException("큐가 가득 찼어요.");
+            }
+        };
     }
 
     private CodeReviewInterview reloadInterview(Long interviewId) {
@@ -366,8 +483,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     }
 
     private String readStateValue(Long interviewId, int step) {
-        return (String) redissonClient.getBucket(CodeReviewProceedStateStore.createKey(interviewId, step),
-                StringCodec.INSTANCE).get();
+        return stateTestSupport.readState(interviewId, step);
     }
 
     private String readFailCount(Long interviewId) {

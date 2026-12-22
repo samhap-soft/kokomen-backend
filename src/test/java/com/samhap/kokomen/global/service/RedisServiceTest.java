@@ -55,6 +55,66 @@ class RedisServiceTest extends BaseTest {
         );
     }
 
+    // 코드 리뷰 평가 상태처럼 자기 값일 때만 바꿀 때 쓴다. 응답을 잃은 명령을 다시 보내 이미 새 값이면 바꾼 것으로 본다.
+    @Test
+    void 값이_기대한_값일_때만_새_값과_만료_시간으로_바꾼다() {
+        // given
+        String key = "test-compare-and-set-key";
+        redisService.setValue(key, "before", Duration.ofSeconds(10));
+
+        // when
+        boolean mismatched = redisService.compareAndSet(key, "other", "after", Duration.ofMinutes(5));
+        String afterMismatch = readValue(key);
+        boolean matched = redisService.compareAndSet(key, "before", "after", Duration.ofMinutes(5));
+        boolean resent = redisService.compareAndSet(key, "before", "after", Duration.ofMinutes(5));
+
+        // then
+        assertAll(
+                () -> assertThat(mismatched).isFalse(),
+                () -> assertThat(afterMismatch).isEqualTo("before"),
+                () -> assertThat(matched).isTrue(),
+                () -> assertThat(resent).isTrue(),
+                () -> assertThat(readValue(key)).isEqualTo("after"),
+                () -> assertThat(redissonClient.getBucket(key, StringCodec.INSTANCE).remainTimeToLive())
+                        .isGreaterThan(Duration.ofMinutes(4).toMillis())
+        );
+    }
+
+    @Test
+    void 없는_키는_바꾸지_않는다() {
+        // given
+        String key = "test-compare-and-set-missing-key";
+
+        // when
+        boolean changed = redisService.compareAndSet(key, "before", "after", Duration.ofMinutes(5));
+
+        // then
+        assertAll(
+                () -> assertThat(changed).isFalse(),
+                () -> assertThat(readValue(key)).isNull()
+        );
+    }
+
+    @Test
+    void 값이_기대한_값일_때만_지운다() {
+        // given
+        String key = "test-compare-and-delete-key";
+        redisService.setValue(key, "mine", Duration.ofSeconds(10));
+
+        // when
+        boolean mismatched = redisService.compareAndDelete(key, "other");
+        String afterMismatch = readValue(key);
+        boolean matched = redisService.compareAndDelete(key, "mine");
+
+        // then
+        assertAll(
+                () -> assertThat(mismatched).isFalse(),
+                () -> assertThat(afterMismatch).isEqualTo("mine"),
+                () -> assertThat(matched).isTrue(),
+                () -> assertThat(readValue(key)).isNull()
+        );
+    }
+
     // 시스템 설계 API는 자기 경계(진행 락, 채점 상태 조회)에서만 사용자 문구로 바꾼다. 다른 API가 기대는 공용 감싸기는 그대로다.
     @Test
     void Redis_오류는_공용_레디스_예외_문구의_500으로_감싼다() {
@@ -69,5 +129,9 @@ class RedisServiceTest extends BaseTest {
                 .hasMessage("레디스 예외 발생")
                 .satisfies(exception -> assertThat(((RedisException) exception).getHttpStatusCode())
                         .isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR));
+    }
+
+    private String readValue(String key) {
+        return redisService.get(key, String.class).orElse(null);
     }
 }

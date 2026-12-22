@@ -22,6 +22,7 @@ import com.samhap.kokomen.global.BaseControllerTest;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemFixtureBuilder;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewSeedProblem;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
@@ -63,7 +64,7 @@ class CodeReviewInterviewControllerTest extends BaseControllerTest {
     @Autowired
     private CodeReviewProblemTestSupport problemTestSupport;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private CodeReviewInterviewRepository codeReviewInterviewRepository;
     @Autowired
@@ -260,7 +261,7 @@ class CodeReviewInterviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember();
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
         MockHttpSession session = loginSession(member);
 
         // when & then
@@ -293,7 +294,7 @@ class CodeReviewInterviewControllerTest extends BaseControllerTest {
         // given
         Member member = saveMember();
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(interviewId, 2);
+        stateTestSupport.markFailed(interviewId, 2);
         MockHttpSession session = loginSession(member);
 
         // when & then

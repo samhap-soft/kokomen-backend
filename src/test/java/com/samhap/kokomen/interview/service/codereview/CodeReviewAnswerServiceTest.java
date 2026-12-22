@@ -16,6 +16,9 @@ import com.samhap.kokomen.global.exception.ForbiddenException;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.exception.ServiceUnavailableException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport.Pause;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
@@ -43,6 +46,11 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.client.codec.StringCodec;
@@ -57,7 +65,11 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     @Autowired
     private CodeReviewAnswerService answerService;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewInterviewService codeReviewInterviewService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
+    @Autowired
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
@@ -83,7 +95,7 @@ class CodeReviewAnswerServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(interviewId, 2);
+        stateTestSupport.markFailed(interviewId, 2);
 
         // when & then
         assertThat(answerService.precheck(interviewId, member.getId(), 2)).isEqualTo(2);
@@ -98,7 +110,7 @@ class CodeReviewAnswerServiceTest extends BaseTest {
         Long reviewingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
         Long followUpId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
         Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markPending(pendingId, 2);
+        stateTestSupport.markPending(pendingId, 2);
 
         // when & then
         assertAll(
@@ -157,6 +169,29 @@ class CodeReviewAnswerServiceTest extends BaseTest {
                         CodeReviewInterviewTestSupport.ANSWERS.get(0))),
                 () -> assertThat(command.currentTurn()).isEqualTo(new CodeReviewTurn(2,
                         CodeReviewInterviewTestSupport.QUESTIONS.get(1), ANSWER))
+        );
+    }
+
+    // 답변 제출 준비도 새 시도의 LLM_PENDING을 그 트랜잭션 안에서 쓴다. 준비가 끝나면 면접 조회와 폴링은 앞 시도의 LLM_FAILED가 아니라
+    // 채점 중을 본다(교차 리뷰 #8).
+    @Test
+    void 답변_제출_준비는_새_시도의_LLM_PENDING을_쓰고_그_시도_id를_돌려준다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        stateTestSupport.markFailed(interviewId, 2);
+
+        // when
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+
+        // then
+        assertAll(
+                () -> assertThat(stateTestSupport.readRawValue(interviewId, 2))
+                        .isEqualTo("LLM_PENDING:" + draft.attemptId()),
+                () -> assertThat(answerService.findAnswerResult(interviewId, member.getId(), 2).proceedState())
+                        .isEqualTo(InterviewProceedState.LLM_PENDING),
+                () -> assertThat(codeReviewInterviewService.findInterview(interviewId, member.getId())
+                        .curAnswerProceedState()).isEqualTo("LLM_PENDING")
         );
     }
 
@@ -234,21 +269,200 @@ class CodeReviewAnswerServiceTest extends BaseTest {
         );
     }
 
-    // 준비한 뒤 저장하기 전에 다른 요청이 같은 질문에 답을 저장했으면(락이 TTL로 풀린 경우) 두 번째 답은 지금 질문이 아니다.
+    // 시도 id로 거르지 못한 앞 시도도(Redis 장애 조치로 새 시도의 기록을 잃어 앞 시도가 지금 시도로 보이는 경우) 그 질문에 이미 답이
+    // 저장됐으면 지금 질문이 아니다.
     @Test
     void 저장할_때_지금_질문이_아니면_저장하지_않는다() {
         // given
         Member member = saveMember(2);
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        AnswerDraft first = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
         AnswerDraft second = answerService.prepare(interviewId, member.getId(), 1, "다른 탭의 답변");
+        stateTestSupport.expire(interviewId, 1);
+        AnswerDraft first = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
         answerService.saveAnswer(first, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION));
+        stateTestSupport.markPending(interviewId, 1, second.attemptId());
 
         // when & then
         assertThatThrownBy(() -> answerService.saveAnswer(second, new CodeReviewAnswerEvaluation(A, "피드백", "질문")))
                 .isInstanceOf(ConflictException.class)
                 .hasMessage("지금 질문이 아니에요.");
         assertThat(readTokenCount(member)).isEqualTo(1);
+    }
+
+    // 진행 락과 채점 상태가 TTL로 풀린 뒤 같은 질문에 고친 답을 다시 냈으면, 앞 시도의 채점이 늦게 끝나도 저장·차감하지 않는다. 고친 답이
+    // 저장된다(교차 리뷰 #2).
+    @Test
+    void 같은_질문에_다시_낸_답이_있으면_앞_시도의_채점은_저장하지_않고_지금_시도의_채점을_저장한다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        AnswerDraft stale = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+        stateTestSupport.expire(interviewId, 2);
+        AnswerDraft current = answerService.prepare(interviewId, member.getId(), 2, "고친 답변");
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveAnswer(stale,
+                new CodeReviewAnswerEvaluation(A, "앞 시도의 피드백", "앞 시도의 다음 질문")))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        assertThat(readTokenCount(member)).isEqualTo(2);
+        answerService.saveAnswer(current, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION));
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(answerRepository.findByQuestion(questions.get(1))).get()
+                        .extracting(CodeReviewAnswer::getContent, CodeReviewAnswer::getAnswerRank)
+                        .containsExactly("고친 답변", B),
+                () -> assertThat(questions).extracting(CodeReviewQuestion::getContent).last()
+                        .isEqualTo(NEXT_QUESTION),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    @Test
+    void 마지막_질문에_다시_낸_답이_있으면_앞_시도의_채점으로_면접을_끝내지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft stale = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        stateTestSupport.expire(interviewId, 3);
+        AnswerDraft current = answerService.prepare(interviewId, member.getId(), 3, "고친 답변");
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveLastAnswer(stale,
+                new CodeReviewEndEvaluation(A, "앞 시도의 피드백", "앞 시도의 종합 피드백")))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isTrue(),
+                () -> assertThat(reload(interviewId).getReportScore()).isNull(),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isZero(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+        answerService.saveLastAnswer(current, new CodeReviewEndEvaluation(D, "피드백", TOTAL_FEEDBACK));
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().getTotalFeedback())
+                        .isEqualTo(TOTAL_FEEDBACK),
+                () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    // 진행 락과 채점 상태가 TTL로 풀린 뒤 같은 질문에 다시 낸 답의 준비가, 앞 시도의 저장이 커밋되기 직전에 지금 질문을 읽으면 그 답도
+    // 받는다(202). 앞 시도의 답이 저장되고 받은 답은 채점 뒤 버려진다(교차 리뷰 #2). 준비도 같은 code_review_interview 행을 잠가, 앞 저장이
+    // 커밋될 때까지 기다린 뒤 이미 답한 질문을 보고 409로 끝난다. 앞 저장은 토큰 차감 직전(flush 뒤)에 세우므로 자기 쓰기로도 그 행을 쥐고
+    // 있어, 이 두 테스트는 준비 쪽 잠금을 고정한다. 저장 쪽 잠금은 아래 테스트가 고정한다.
+    @Test
+    void 답변_저장이_커밋되기_전에_같은_질문에_다시_낸_답은_커밋을_기다리고_409다() throws Exception {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+
+        // when & then
+        raceResubmissionWith(interviewId, member, 2,
+                () -> answerService.saveAnswer(draft, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION)),
+                "지금 질문이 아니에요.");
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(answerRepository.findByQuestion(questions.get(1))).get()
+                        .extracting(CodeReviewAnswer::getContent).isEqualTo(ANSWER),
+                () -> assertThat(questions).hasSize(3),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    @Test
+    void 마지막_답변_저장이_커밋되기_전에_다시_낸_답은_커밋을_기다리고_409다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when & then
+        raceResubmissionWith(interviewId, member, 3,
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
+                "이미 끝난 면접이에요.");
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().getTotalFeedback())
+                        .isEqualTo(TOTAL_FEEDBACK),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30),
+                () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    // 답변 저장도 처음부터 면접 행을 잠근다. 앞 저장을 행 잠금 직후(첫 시도 확인 전, 아무것도 쓰기 전)에 세우면 같은 질문에 다시 낸 답의
+    // 준비는 그 잠금을 기다리고, 앞 저장이 커밋한 뒤 이미 답한 질문을 보고 409다(교차 리뷰 #3).
+    @Test
+    void 답변_저장은_처음부터_면접_행을_잠가_다시_낸_답이_기다린다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+
+        // when & then
+        assertResubmissionWaitsForSaveLock(interviewId, member, 2,
+                () -> answerService.saveAnswer(draft, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION)),
+                "지금 질문이 아니에요.");
+        assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId)))
+                .hasSize(3);
+    }
+
+    // 마지막 답변 저장은 행을 처음 잠그는 쓰기가 flush의 면접 UPDATE다(차감 직전 확인 뒤). 처음부터 잠그지 않으면 그 사이 채점 상태가 TTL로
+    // 사라졌을 때 다시 낸 답의 준비가 행을 잡고 끝나지 않은 면접을 보아 202를 받고, 앞 답이 면접을 끝낸 뒤 그 답은 버려진다.
+    @Test
+    void 마지막_답변_저장은_처음부터_면접_행을_잠가_다시_낸_답이_기다린다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when & then
+        assertResubmissionWaitsForSaveLock(interviewId, member, 3,
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
+                "이미 끝난 면접이에요.");
+        assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isFalse();
+    }
+
+    // 지금 시도인지는 행 잠금 직후와 차감 직전에 두 번 본다. 그 사이 채점 상태가 TTL로 사라졌으면 차감 직전 확인에서 낡은 시도로 보고
+    // 저장·차감하지 않는다(교차 리뷰 #2 "저장 직전에 다시 확인").
+    @Test
+    void 답변을_저장하는_사이_채점_상태가_사라지면_차감_직전_확인에서_저장하지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+        raceTestSupport.beforeStateRead(interviewId, 2, 2, () -> stateTestSupport.expire(interviewId, 2));
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveAnswer(draft,
+                new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION)))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(questions).hasSize(2),
+                () -> assertThat(answerRepository.findByQuestion(questions.get(1))).isEmpty(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    @Test
+    void 마지막_답변을_저장하는_사이_채점_상태가_사라지면_차감_직전_확인에서_면접을_끝내지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        raceTestSupport.beforeStateRead(interviewId, 3, 2, () -> stateTestSupport.expire(interviewId, 3));
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveLastAnswer(draft,
+                new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isTrue(),
+                () -> assertThat(reload(interviewId).getReportScore()).isNull(),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isZero(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
     }
 
     @Test
@@ -276,9 +490,9 @@ class CodeReviewAnswerServiceTest extends BaseTest {
         // given
         Member member = saveMember(1);
         Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markPending(pendingId, 1);
+        stateTestSupport.markPending(pendingId, 1);
         Long failedId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
-        stateStore.markFailed(failedId, 1);
+        stateTestSupport.markFailed(failedId, 1);
         Long noneId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
 
         // when & then
@@ -325,6 +539,67 @@ class CodeReviewAnswerServiceTest extends BaseTest {
                 () -> assertThatThrownBy(() -> answerService.findAnswerResult(followUpId, other.getId(), null))
                         .isInstanceOf(ForbiddenException.class)
         );
+    }
+
+    /**
+     * 앞 시도의 저장(save)을 토큰 차감 직전(flush 뒤, 커밋 전)에 세우고, 채점 상태가 TTL로 사라진 뒤 같은 질문에 다시 낸 답의 준비를
+     * 시작한다. 그 준비가 지금 질문을 읽었거나 행 잠금을 기다리기 시작하면 앞 저장을 풀고, 다시 낸 답의 준비가 409(message)로 끝나는지 본다.
+     */
+    private void raceResubmissionWith(Long interviewId, Member member, int questionOrder, Runnable save,
+                                      String message) throws Exception {
+        Pause pause = raceTestSupport.pauseTokenCharge(member.getId());
+        CountDownLatch resubmissionRead = raceTestSupport.signalStateRead(interviewId, questionOrder);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        ExecutorService resubmitter = CodeReviewRaceTestSupport.newResubmissionExecutor();
+        try {
+            Future<?> saving = worker.submit(save);
+            assertThat(pause.awaitPaused()).isTrue();
+            stateTestSupport.expire(interviewId, questionOrder);
+            Future<AnswerDraft> resubmission = resubmitter.submit(
+                    () -> answerService.prepare(interviewId, member.getId(), questionOrder, "고친 답변"));
+            raceTestSupport.awaitReadOrRowLockWait(resubmissionRead);
+            pause.release();
+
+            saving.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> resubmission.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(),
+                    TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ConflictException.class)
+                    .hasRootCauseMessage(message);
+        } finally {
+            pause.release();
+            worker.shutdown();
+            resubmitter.shutdown();
+        }
+    }
+
+    /**
+     * 앞 시도의 저장(save)을 행 잠금 직후(첫 시도 확인 전, 아무것도 쓰기 전)에 세우고 같은 질문에 다시 낸 답의 준비를 시작한다. 그 준비가
+     * 끝나지 않고 행 잠금을 기다리는지 보고, 앞 저장을 풀어 그 준비가 409(message)로 끝나는지 본다.
+     */
+    private void assertResubmissionWaitsForSaveLock(Long interviewId, Member member, int questionOrder, Runnable save,
+                                                    String message) throws Exception {
+        Pause pause = raceTestSupport.pauseFirstStateRead(interviewId, questionOrder);
+        ExecutorService worker = CodeReviewRaceTestSupport.newWorkerExecutor();
+        ExecutorService resubmitter = CodeReviewRaceTestSupport.newResubmissionExecutor();
+        try {
+            Future<?> saving = worker.submit(save);
+            assertThat(pause.awaitPaused()).isTrue();
+            Future<AnswerDraft> resubmission = resubmitter.submit(
+                    () -> answerService.prepare(interviewId, member.getId(), questionOrder, "고친 답변"));
+            raceTestSupport.awaitDoneOrRowLockWait(resubmission);
+
+            assertThat(resubmission.isDone()).isFalse();
+            pause.release();
+            saving.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThatThrownBy(() -> resubmission.get(CodeReviewRaceTestSupport.TIMEOUT.toMillis(),
+                    TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(ConflictException.class)
+                    .hasRootCauseMessage(message);
+        } finally {
+            pause.release();
+            worker.shutdown();
+            resubmitter.shutdown();
+        }
     }
 
     private void assertConflict(Long interviewId, Member member, Integer questionOrder, String message) {

@@ -13,6 +13,7 @@ import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemFixtureBuilder;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewSeedProblem;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
@@ -47,7 +48,7 @@ class CodeReviewInterviewServiceTest extends BaseTest {
     @Autowired
     private CodeReviewInterviewService codeReviewInterviewService;
     @Autowired
-    private CodeReviewProceedStateStore stateStore;
+    private CodeReviewProceedStateTestSupport stateTestSupport;
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
     @Autowired
@@ -176,7 +177,7 @@ class CodeReviewInterviewServiceTest extends BaseTest {
         // given
         Member member = saveMember();
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         // when
         CodeReviewInterviewResponse response = codeReviewInterviewService.findInterview(interviewId, member.getId());
@@ -202,7 +203,7 @@ class CodeReviewInterviewServiceTest extends BaseTest {
         // given
         Member member = saveMember();
         Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markCompleted(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markCompleted(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
 
         // when & then
         assertThat(codeReviewInterviewService.findInterview(interviewId, member.getId()).curAnswerProceedState())
@@ -215,7 +216,7 @@ class CodeReviewInterviewServiceTest extends BaseTest {
         // given
         Member member = saveMember();
         Long failedId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
-        stateStore.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
+        stateTestSupport.markFailed(failedId, CodeReviewProceedStateStore.REVIEW_STEP);
         Long expiredId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
 
         // when
@@ -237,9 +238,9 @@ class CodeReviewInterviewServiceTest extends BaseTest {
         Member member = saveMember();
         Long noneId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
         Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markPending(pendingId, 2);
+        stateTestSupport.markPending(pendingId, 2);
         Long failedId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
-        stateStore.markFailed(failedId, 2);
+        stateTestSupport.markFailed(failedId, 2);
 
         // when
         CodeReviewInterviewResponse none = codeReviewInterviewService.findInterview(noneId, member.getId());
@@ -273,7 +274,7 @@ class CodeReviewInterviewServiceTest extends BaseTest {
         // given
         Member member = saveMember();
         Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
-        stateStore.markFailed(interviewId, 3);
+        stateTestSupport.markFailed(interviewId, 3);
 
         // when
         CodeReviewInterviewResponse response = codeReviewInterviewService.findInterview(interviewId, member.getId());

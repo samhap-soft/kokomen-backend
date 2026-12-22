@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
@@ -110,6 +111,24 @@ public class CodeReviewInterviewService {
     @Transactional(readOnly = true)
     public CodeReviewInterview readOwnedInterview(Long interviewId, Long memberId) {
         CodeReviewInterview codeReviewInterview = codeReviewInterviewRepository.findByInterviewId(interviewId)
+                .orElseThrow(() -> new NotFoundException(INTERVIEW_NOT_FOUND.getMessage()));
+        if (!codeReviewInterview.getInterview().isInterviewee(memberId)) {
+            throw new ForbiddenException(NOT_OWNER.getMessage());
+        }
+        return codeReviewInterview;
+    }
+
+    /**
+     * {@link #readOwnedInterview}와 같지만 code_review_interview 행에 쓰기 잠금을 걸고, 잠금은 부른 트랜잭션이 끝날 때 풀린다. 리뷰 제출
+     * 준비·리뷰 평가 저장·답변 제출 준비·답변 저장이 이 행을 먼저 잠가 차례로 돈다. 진행 락과 평가 상태가 TTL로 풀린 뒤 다시 낸 제출과
+     * 앞 시도의 저장이 겹쳐도, 한쪽이 커밋한 뒤에 다른 쪽이 최신 상태로 검사한다.
+     *
+     * <p>트랜잭션의 첫 읽기로 부른다. MySQL(REPEATABLE READ)은 첫 일반 읽기 때 스냅숏을 정하므로, 잠그기 전에 다른 행을 읽으면 잠금을
+     * 기다리는 동안 커밋된 저장이 그 뒤의 읽기에 보이지 않는다.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public CodeReviewInterview readOwnedInterviewForUpdate(Long interviewId, Long memberId) {
+        CodeReviewInterview codeReviewInterview = codeReviewInterviewRepository.findByInterviewIdForUpdate(interviewId)
                 .orElseThrow(() -> new NotFoundException(INTERVIEW_NOT_FOUND.getMessage()));
         if (!codeReviewInterview.getInterview().isInterviewee(memberId)) {
             throw new ForbiddenException(NOT_OWNER.getMessage());
