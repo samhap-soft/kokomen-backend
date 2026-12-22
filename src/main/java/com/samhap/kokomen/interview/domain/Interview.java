@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.domain;
 import com.samhap.kokomen.global.domain.BaseEntity;
 import com.samhap.kokomen.global.dto.ClientIp;
 import com.samhap.kokomen.global.exception.BadRequestException;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignInterview;
 import com.samhap.kokomen.member.domain.Member;
 import jakarta.persistence.Column;
@@ -154,6 +155,14 @@ public class Interview extends BaseEntity {
     public static Interview forSystemDesign(Member member) {
         return new Interview(null, member, null, SystemDesignInterview.MAX_QUESTION_COUNT, InterviewState.IN_PROGRESS,
                 InterviewMode.TEXT, InterviewType.SYSTEM_DESIGN, null, null, 0L, 0L, null, null);
+    }
+
+    /**
+     * 루트 질문 없이 시작하는 코드 리뷰 면접(리뷰 1번 + 꼬리질문 3개). 문제·단계·리뷰는 code_review_interview 행이 갖는다.
+     */
+    public static Interview forCodeReview(Member member) {
+        return new Interview(null, member, null, CodeReviewInterview.MAX_QUESTION_COUNT, InterviewState.IN_PROGRESS,
+                InterviewMode.TEXT, InterviewType.CODE_REVIEW, null, null, 0L, 0L, null, null);
     }
 
     private void validateMaxQuestionCount(Integer maxQuestionCount) {
