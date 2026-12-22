@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemFixtureBuilder;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewSeedProblem;
@@ -28,6 +29,7 @@ import com.samhap.kokomen.interview.domain.codereview.CodeReviewProblemState;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewQuestion;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewStage;
 import com.samhap.kokomen.interview.repository.InterviewRepository;
+import com.samhap.kokomen.interview.repository.codereview.dto.CodeReviewInterviewListItem;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
 import java.util.List;
@@ -65,6 +67,8 @@ class CodeReviewInterviewRepositoryTest extends BaseTest {
     private JdbcTemplate jdbcTemplate;
     @Autowired
     private TransactionTemplate transactionTemplate;
+    @Autowired
+    private CodeReviewInterviewTestSupport interviewTestSupport;
 
     @Test
     void 문제를_코드와_함께_저장하고_난이도와_상태로_찾는다() {
@@ -353,5 +357,35 @@ class CodeReviewInterviewRepositoryTest extends BaseTest {
     private CodeReviewInterview saveCodeReviewInterview() {
         return codeReviewInterviewRepository.save(CodeReviewInterview.start(saveInterview(),
                 problemTestSupport.saveProblem()));
+    }
+
+    // 기존 면접 목록의 코드 리뷰 행에 쓰는 값. 답변 수는 저장된 꼬리질문 답변 수이고, 평가가 끝난 리뷰(FOLLOW_UP)는 서비스가 1을 더한다.
+    @Test
+    void 목록_행은_면접별_문제_제목과_단계와_저장된_답변_수를_한_번에_읽는다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        CodeReviewInterview reviewing = interviewTestSupport.saveSubmittedReview(member);
+        CodeReviewInterview followUp = interviewTestSupport.saveEvaluatedReview(member, 2);
+        CodeReviewInterview finished = interviewTestSupport.saveFinished(member);
+        CodeReviewInterview other = interviewTestSupport.saveEvaluatedReview(member, 1);
+        Interview systemDesign = interviewRepository.save(InterviewFixtureBuilder.systemDesign().member(member)
+                .build());
+
+        // when
+        List<CodeReviewInterviewListItem> items = codeReviewInterviewRepository.findListItemsByInterviewIdIn(List.of(
+                reviewing.getInterview().getId(), followUp.getInterview().getId(), finished.getInterview().getId(),
+                systemDesign.getId()));
+
+        // then
+        assertThat(items).containsExactlyInAnyOrder(
+                new CodeReviewInterviewListItem(reviewing.getInterview().getId(), CodeReviewSeedProblem.TITLE,
+                        CodeReviewStage.REVIEW, 0L),
+                new CodeReviewInterviewListItem(followUp.getInterview().getId(), CodeReviewSeedProblem.TITLE,
+                        CodeReviewStage.FOLLOW_UP, 2L),
+                new CodeReviewInterviewListItem(finished.getInterview().getId(), CodeReviewSeedProblem.TITLE,
+                        CodeReviewStage.FOLLOW_UP, 3L));
+        assertThat(other.getInterview().getId()).isNotIn(items.stream()
+                .map(CodeReviewInterviewListItem::interviewId)
+                .toList());
     }
 }
