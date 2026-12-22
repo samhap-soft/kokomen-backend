@@ -1,0 +1,8 @@
+{
+  "proceed_state": "COMPLETED",
+  "interview_state": "IN_PROGRESS",
+  "stage": "FOLLOW_UP",
+  "cur_answer_rank": "C",
+  "next_question_id": 2,
+  "next_question": "쿠폰을 적용하는 부분에서, 이 요청을 보낸 회원과 쿠폰 사이의 관계는 어떻게 확인되고 있나요?"
+}
