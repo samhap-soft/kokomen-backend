@@ -947,6 +947,375 @@ include::{snippetsDir}/system-design-interview-find-public-report-not-found/http
 include::{snippetsDir}/system-design-interview-find-public-report-not-found/http-response.adoc[]
 include::{snippetsDir}/system-design-interview-find-public-report-not-found/response-fields.adoc[]
 
+== 코드 리뷰 면접
+
+모든 API는 로그인한 회원만 쓸 수 있다(로그인하지 않으면 401 ``로그인이 필요합니다``). 경로의 면접 ID가 숫자가 아니거나, 없는 면접이거나,
+코드 리뷰가 아닌 면접이면 404 ``면접을 찾을 수 없어요.``, 다른 회원의 면접이면 403 ``본인의 면접만 볼 수 있어요.``다. 오류 본문은
+``{"message": ...}``이다. 문구를 보여 주는 규칙과 화면을 이어 가는 방법은 바로 아래 "프론트 연동 안내"에 모았다.
+
+면접은 리뷰 1번과 꼬리질문 3개로 이뤄진다. 면접자가 PR 하나(새 파일 하나)에 줄 범위별 코멘트와 총평을 달아 내면(리뷰 단계 ``REVIEW``),
+서버가 리뷰를 평가해 리뷰 등급과 첫 꼬리질문을 만든다. 그 뒤 꼬리질문 단계(``FOLLOW_UP``)에서 질문 3개에 차례로 답하고, 3번째 답이
+채점되면 면접이 끝나고 리포트가 만들어진다.
+
+=== 프론트 연동 안내
+
+이 절의 API를 붙일 때 함께 지켜야 할 규칙이다. 엔드포인트마다의 검사 순서와 문구는 아래 각 절에 있다.
+
+.요청 형식과 오류 문구
+* 본문이 있는 요청(리뷰 제출, 답변 제출)은 ``Content-Type: application/json``으로 보낸다. 헤더가 다른 형식이거나
+  (예: ``fetch``에 헤더 없이 문자열 본문을 넘기면 붙는 ``text/plain``) 본문을 담았는데 헤더가 없으면, 로그인 확인 다음 면접을 보는
+  검사(404·403·409 등)보다 먼저 415 ``지원하지 않는 Content-Type입니다.``다. JSON 문법이 틀린 본문(예: ``{"comments":``)도 같은 자리에서
+  400 ``잘못된 요청 형식입니다. JSON 형식을 확인해주세요.``다. 헤더도 본문도 없는 요청과 빈 본문은 면접 상태를 본 다음 형식 오류로
+  400이다(리뷰는 ``리뷰 형식이 맞지 않아요.``, 답변은 ``답변은 1~3000자로 적어 주세요.``). 본문이 없는 요청(시작)은 헤더가 없어도 된다.
+  본문의 모르는 필드는 읽지 않고 버린다.
+* 오류 ``message``는 사용자에게 그대로 보여 줘도 되는 문구다. 다만 아래는 따로 처리한다.
+** 401(로그인하지 않았거나 세션이 끝남)은 문구 대신 로그인 화면으로 보낸다.
+** 400 ``토큰 갯수가 부족합니다.``는 토큰 구매 안내로 이어 준다. 시작하려면 토큰 4개(리뷰 1번 + 꼬리질문 3개분), 리뷰나 답변을
+   내려면 1개가 있어야 한다. 시작은 개수만 보고 차감하지 않는다. 토큰은 리뷰 평가와 답변 채점이 저장될 때마다 1개씩 차감한다
+   (면접 전체 4개). 평가나 채점에 실패한 제출은 차감하지 않는다.
+** 단계·순번 409(``이미 리뷰를 제출했어요.``, ``리뷰를 제출하고 평가가 끝난 뒤에 답할 수 있어요.``, ``지금 질문이 아니에요.``,
+   ``이미 답변을 제출했어요.``, ``이미 끝난 면접이에요.``, ``아직 리뷰를 제출하지 않았어요.``, ``면접이 끝나야 리포트를 볼 수 있어요.``)는
+   화면이 서버 상태와 어긋났다는 뜻이다(다른 탭·기기에서 진행한 경우, 응답을 받지 못해 다시 보낸 경우 등). 처음 보낸 요청이어도 면접
+   조회로 화면을 맞춘다.
+** 415와 400 ``잘못된 요청 형식입니다. JSON 형식을 확인해주세요.``는 요청을 잘못 만들었다는 뜻이라 개발 중에 고친다.
+** 409 ``이전 요청을 처리하고 있어요. 잠시 후 다시 시도해 주세요.``는 같은 회원의 다른 진행 요청(이 면접이나 다른 코드 리뷰·시스템
+   설계 면접의 평가, 기존 면접 답변 채점 등)을 처리하는 중이라는 뜻이다. 아무것도 저장하지 않았으니 잠시 뒤 다시 보낸다. 반대로 코드
+   리뷰 평가를 처리하는 동안에는 같은 회원의 기존 면접 답변 제출이 400 ``이미 처리 중인 답변이 있습니다. 잠시 후 다시 시도해주세요.``를
+   받는다(시스템 설계와 같다).
+** Redis 장애 때는 리뷰 제출·리뷰 결과 조회·답변 제출·답변 결과 조회가 503
+   ``일시적인 문제로 요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요.``를 줄 수 있다. 아무것도 저장하지 않고 토큰도 쓰지 않으니
+   잠시 뒤 다시 보낸다. 다만 결과 조회의 503은 오류를 먼저 보이지 말고 아래 "평가 결과 기다리기"대로 면접 조회로 이어 간다. 면접
+   조회는 Redis를 읽지 못해도 200이다. 이때 ``cur_answer_proceed_state``는 리뷰를 냈고 평가가 없으면 ``LLM_PENDING``, 꼬리질문
+   단계면 ``NONE``이다. 리포트는 Redis를 읽지 않는다.
+* 응답의 글은 서버가 거르지 않고 그대로 담는다. 코멘트·총평·답변은 회원이 쓴 글이고, 꼬리질문·피드백·판정 이유·종합 피드백은 LLM이 쓴
+  글이다. HTML로 해석하지 말고 글자로만 그린다.
+* 글자 수는 JS ``.length``와 같은 단위(UTF-16 코드 단위)로 센다. 그래서 이모지 하나가 2자 이상으로 셀 수 있다. 코멘트 본문(1~1,000자),
+  총평(0~2,000자), 답변(1~3,000자)은 다듬지 않고 받은 그대로 세고 저장한다. 공백만 있는 코멘트 본문과 답변은 400이다. 총평은 비어도
+  되지만, 코멘트도 없으면 400 ``코멘트나 총평 중 하나는 적어 주세요.``다.
+
+.리뷰 형식
+* 리뷰 본문은 ``{"comments": [...], "summary": "..."}``이고 두 키가 모두 있어야 한다(``comments``는 배열, ``summary``는 문자열).
+  코멘트는 30개까지이고 각각 ``start_line``·``end_line``(정수)과 ``body``다.
+* 줄 번호는 1부터이고 ``problem.code``를 ``split("\n")``한 순서다. 시작 줄 ≤ 끝 줄이어야 하고 끝 줄은 코드의 줄 수를 넘지 않는다.
+  줄은 JSON 숫자여야 한다(``23.0``처럼 정수 값의 실수는 받고, 문자열 ``"23"``은 400이다).
+* 검사 순서와 문구는 목과 같다: 본문 형식 → 코멘트 수 → 총평 길이 → 코멘트와 총평이 모두 빔 → 코멘트마다(배열 순서) 형식 → 줄 범위 →
+  본문 길이. 처음 어긴 것 하나만 400으로 알린다.
+* ``comment_id``는 서버가 제출 순서대로 1부터 붙인다. 응답의 코멘트는 시작 줄, 그다음 ``comment_id`` 순서다. 평가에 실패한 리뷰를 다시
+  내면 이전 코멘트를 지우고 새 제출 기준으로 다시 붙인다.
+
+.제출본 보관
+* 리뷰 제출본은 평가 전에 서버에 저장된다. 평가 중이거나 평가에 실패한 리뷰도 면접 조회의 ``review``(코멘트와 총평)에 그대로 나오니,
+  실패한 리뷰는 그 값으로 화면을 채워 다시 내게 하면 된다.
+* 답변은 채점에 성공한 뒤에만 저장된다. 채점 중이거나 채점에 실패한 답변은 서버에 남지 않는다(면접 조회의 ``prev_questions_and_answers``에도
+  없다). 실패한 답변을 다시 내려면 프론트가 마지막에 낸 답변을 갖고 있어야 한다. 202를 받기 전에도 서버는 이미 채점을 시작했을 수
+  있으니, 답변 제출을 보내기 전에 면접 ID·질문 순번과 함께 브라우저에 보관한다. 그 질문의 답이 저장된 것을 알면 지운다(답변 결과
+  조회가 ``COMPLETED``이거나, 면접 조회에서 ``cur_question_id``가 넘어갔거나 ``interview_state``가 ``FINISHED``인 경우).
+
+.평가 결과 기다리기
+* 리뷰 제출이나 답변 제출이 202면 결과 조회를 1초마다 부른다. 리뷰와 1·2번째 답변은 최대 30번, 리포트까지 만드는 3번째 답변은 최대
+  90번이다. ``COMPLETED``면 다음 질문(3번째 답변이면 리포트)으로 가고, ``LLM_FAILED``면 같은 리뷰(면접 조회의 ``review``)나 보관한 답변을
+  다시 낼 수 있게 한다.
+* 서버는 평가 호출 하나를 85초에서 끊고 ``LLM_FAILED``로 끝낸다(서버가 LLM 호출을 다시 시도하는 시간까지 포함한 상한). 그래서 3번째
+  답변은 90번 안에 ``COMPLETED``나 ``LLM_FAILED``가 오는 것이 기준이다. 리뷰와 1·2번째 답변은 보통 30초 안에 끝나지만, 코멘트가 많거나
+  생성이 느린 때는 30초를 넘겨 저장될 수 있다. 이때도 아래처럼 면접 조회로 이어 가면 된다.
+* 실제 모델로 잰 LLM 호출 시간(2026-12-22, ap-northeast-2, 서버 저장과 폴링 간격은 빠짐): 리뷰 평가 16번 5.6~8.3초,
+  1·2번째 답변 채점 최대 10.6초, 3번째 답변 최대 11.4초, 코멘트 30개 리뷰 1번 20.7초(이 1번은 서버 검증에 걸려 ``LLM_FAILED``로
+  끝났다). 운영 리전과 그때의 부하에 따라 달라진다.
+* 한도까지 ``LLM_PENDING``이 이어지면 포기하거나 오류를 보이기 전에 반드시 면접 조회를 다시 불러 이어 간다. 폴링이 네트워크 오류나
+  5xx로 끊겼을 때도 같다. 평가가 늦어지거나 배포로 평가가 중간에 사라졌을 때 이어 갈 수 있는 길은 이것뿐이다.
+** ``interview_state``가 ``FINISHED``면 리포트로 간다.
+** 리뷰를 기다리던 중 ``stage``가 ``FOLLOW_UP``이면 리뷰 평가가 저장된 것이니 ``cur_question``으로 간다.
+** 답변을 기다리던 중 ``cur_question_id``가 기다리던 순번보다 크면 답변이 저장된 것이니 다음 질문으로 간다.
+** 그대로면 ``cur_answer_proceed_state``를 아래 표대로 처리한다.
+
+[cols="1,1,4", options="header"]
+|===
+| ``stage`` | ``cur_answer_proceed_state`` | 화면
+| ``REVIEW`` | ``NONE``
+| 리뷰를 내지 않았다(``review``가 ``null``). 리뷰 작성 화면을 보인다.
+| ``REVIEW`` | ``LLM_PENDING``
+| 낸 리뷰를 평가하고 있다. 리뷰 결과 조회를 1초마다 이어 간다. 이때 다시 내면 409 ``이미 리뷰를 제출했어요.``다.
+| ``REVIEW`` | ``LLM_FAILED``
+| 리뷰 평가에 실패했다(실패 기록이 사라진 경우도 같다). 토큰은 차감되지 않았다. ``review``의 코멘트와 총평으로 화면을 채워 다시 내게
+한다.
+| ``FOLLOW_UP`` | ``NONE``
+| 지금 질문(``cur_question_id``)에 낸 답변의 기록이 없다. 내지 않았거나, 실패 기록이 5분이 지나 사라졌거나, 서버가 상태를 읽지 못한
+경우다. 입력창을 보이고, 이 질문의 보관한 답변이 있으면 채워 둔다.
+| ``FOLLOW_UP`` | ``LLM_PENDING``
+| 답변을 채점하고 있다. 답변 결과 조회를 1초마다 이어 간다. 이때 다시 내면 409 ``이미 답변을 제출했어요.``다.
+| ``FOLLOW_UP`` | ``LLM_FAILED``
+| 채점에 실패했다. 답변은 저장되지 않았고 토큰도 차감되지 않았다. 보관한 답변으로 입력창을 채워 다시 내게 한다.
+| ``FOLLOW_UP`` | 키 없음
+| 면접이 끝났다(``interview_state``가 ``FINISHED``, ``cur_question_id``·``cur_question``은 ``null``). 리포트로 간다.
+|===
+
+``cur_question_count``는 낸 수다. 리뷰를 냈으면 1(평가 중·실패 포함), 채점이 끝난 답변 수, 지금 질문에 낸 답변이 평가 중이거나
+실패했으면 1을 더한다. 기록이 없을 때 면접 조회는 ``NONE``, 답변 결과 조회는 ``LLM_FAILED``를 준다. 두 값이 달라 보여도 둘 다 답변이
+저장되지 않아 다시 낼 수 있다는 뜻이다.
+
+.응답을 받지 못했을 때
+시작·리뷰 제출·답변 제출의 응답을 받지 못했으면(클라이언트 타임아웃, 네트워크 오류) 다시 보내기 전에 상태를 먼저 본다(시작은 자신의 면접
+목록, 나머지는 면접 조회).
+
+* 시작: 다시 보내면(버튼을 두 번 눌러도) 면접이 하나 더 생긴다. 면접을 끝내거나 지우는 API가 없어 그 면접은 자신의 면접 목록에 진행 중으로
+  남는다(토큰은 차감되지 않는다). 응답이 올 때까지 시작 버튼을 막는다. 응답을 받지 못했으면 자신의 면접 목록
+  (``GET /api/v1/interviews/me``, 기본 최신순)의 맨 위 행이 진행 중인 코드 리뷰 면접(``interview_type``이 ``CODE_REVIEW``,
+  ``interview_state``가 ``IN_PROGRESS``)인지 보고, 그렇다면 그 면접으로 이어 간다.
+* 리뷰 제출: ``review``가 있으면 서버가 받은 것이다. 위 표대로 이어 간다(평가 중에 다시 내면 409 ``이미 리뷰를 제출했어요.``).
+* 답변 제출: 위 "평가 결과 기다리기"의 면접 조회 처리와 같다. 채점 중에 다시 보내면 409 ``이미 답변을 제출했어요.``, 답변이 저장된 뒤에
+  다시 보내면 409 ``지금 질문이 아니에요.``(3번째 답변은 ``이미 끝난 면접이에요.``)다. 다시 보낸 요청이 409면 오류를 보이기 전에 면접
+  조회로 화면을 맞춘다.
+
+.면접 목록의 코드 리뷰 행
+* 자신의 면접 목록(``GET /api/v1/interviews/me``)과 다른 회원의 면접 목록(``GET /api/v1/interviews?member_id=``)에 코드 리뷰 면접은
+  ``interview_type``이 ``CODE_REVIEW``인 행으로 나온다. 다른 회원 목록에는 끝난 면접만 나온다.
+* 행의 값: ``root_question``은 문제 제목(PR 제목), ``interview_category``는 ``코드 리뷰``, ``interview_mode``는 ``TEXT``,
+  ``max_question_count``는 4다. 자신의 목록 행에는 ``cur_answer_count``(평가가 끝난 리뷰 1 + 채점이 끝난 꼬리질문 답변 수, 0~4)도 있다.
+  다른 회원 목록 행에는 기존 행처럼 ``interview_state``와 ``cur_answer_count`` 키가 없다.
+* ``score``는 리포트 점수(``total_score``, 0~100)가 아니라 회원 점수(랭킹)에 더한 등급 점수 합이다. 리뷰 등급과 답변 3개의 등급 점수
+  (A 20, B 10, C 0, D -10, F -20)를 더한 값이라 -80~80이고 음수일 수 있다. 진행 중인 행에는 키가 없다.
+* 행을 누르면 자신의 목록에서는 진행 중이면 면접 조회(이어 하기), 끝났으면 리포트를 연다. 코드 리뷰에는 공개 리포트가 없으니 다른 회원
+  목록의 코드 리뷰 행은 열 곳이 없다. 코드 리뷰 행에는 기존 면접의 ``/check``·``/my-result``·``/result``와 좋아요·좋아요 취소
+  (``POST``·``DELETE /api/v1/interviews/{interviewId}/like``)를 쓰지 않는다. 코드 리뷰 면접 ID면 모두 400
+  ``존재하지 않는 인터뷰입니다.``다. 코드 리뷰에는 조회수·좋아요·메모가 없으니 끝난 행의 ``interview_view_count``(늘 0),
+  ``interview_like_count``(늘 0), ``interview_already_liked``(늘 ``false``), ``submitted_answer_memo_count``,
+  ``has_temp_answer_memo``는 보이지 않는다.
+
+=== 코드 리뷰 면접 시작
+
+요청 본문은 없다. 서버가 ACTIVE BASIC 문제 중 하나를 골라 리뷰 단계(``REVIEW``)로 면접을 만든다. 토큰은 4개 이상 가졌는지만 확인하고
+차감하지 않는다. 토큰이 모자라면 400 ``토큰 갯수가 부족합니다.``이고, 출제할 문제가 없거나 문제 데이터가 잘못됐으면
+400 ``지금은 출제할 코드 리뷰 문제가 없어요. 잠시 후 다시 시도해 주세요.``다(문구를 그대로 보여 주면 된다).
+
+include::{snippetsDir}/code-review-interview-start/http-request.adoc[]
+include::{snippetsDir}/code-review-interview-start/request-headers.adoc[]
+include::{snippetsDir}/code-review-interview-start/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-start/response-fields.adoc[]
+include::{snippetsDir}/code-review-interview-start/curl-request.adoc[]
+
+==== 코드 리뷰 면접 시작 예외 - 토큰 부족
+
+include::{snippetsDir}/code-review-interview-start-not-enough-tokens/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-start-not-enough-tokens/response-fields.adoc[]
+
+==== 코드 리뷰 면접 시작 예외 - 출제할 문제 없음
+
+include::{snippetsDir}/code-review-interview-start-no-problem/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-start-no-problem/response-fields.adoc[]
+
+=== 코드 리뷰 면접 조회
+
+새로고침하거나 다시 들어와도 같은 화면을 복원하는 조회다. 진행 중에는 문제(PR), 낸 리뷰, 지금 꼬리질문과 그 평가 상태, 채점이 끝난
+꼬리질문과 답을 준다. 이 조회는 핵심 포인트, 판정, 등급, 피드백을 주지 않는다. 리뷰와 답변의 등급은 결과 조회(폴링)가 주고, 나머지는
+리포트에서만 준다. ``review``, ``cur_question_id``, ``cur_question``은 값이 없으면 ``null``로 키가 항상 있다. ``cur_answer_proceed_state``는 면접이 끝나면 키가 없다.
+
+==== 코드 리뷰 면접 조회 - 리뷰 작성
+
+include::{snippetsDir}/code-review-interview-find-writing/http-request.adoc[]
+include::{snippetsDir}/code-review-interview-find-writing/request-headers.adoc[]
+include::{snippetsDir}/code-review-interview-find-writing/path-parameters.adoc[]
+include::{snippetsDir}/code-review-interview-find-writing/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-find-writing/response-fields.adoc[]
+
+==== 코드 리뷰 면접 조회 - 리뷰 평가 중
+
+include::{snippetsDir}/code-review-interview-find-review-pending/http-response.adoc[]
+
+==== 코드 리뷰 면접 조회 - 꼬리질문
+
+include::{snippetsDir}/code-review-interview-find-follow-up/http-response.adoc[]
+
+==== 코드 리뷰 면접 조회 - 끝난 면접
+
+include::{snippetsDir}/code-review-interview-find-finished/http-response.adoc[]
+
+==== 코드 리뷰 면접 예외 - 없는 면접
+
+숫자가 아니거나 없는 면접 ID, 코드 리뷰가 아닌 면접 ID는 404다.
+
+include::{snippetsDir}/code-review-interview-not-found/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-not-found/response-fields.adoc[]
+
+==== 코드 리뷰 면접 예외 - 다른 회원의 면접
+
+include::{snippetsDir}/code-review-interview-forbidden/http-response.adoc[]
+include::{snippetsDir}/code-review-interview-forbidden/response-fields.adoc[]
+
+=== 리뷰 제출
+
+리뷰 단계에서 코멘트와 총평을 낸다. 응답은 본문 없는 ``202 Accepted``이고, 평가는 서버가 따로 한다. 결과는 아래 "리뷰 결과 조회 (폴링)"로
+1초마다 조회한다. 제출본은 평가 전에 저장되어 면접 조회의 ``review``에 바로 나온다.
+
+검사 순서는 소유자(404·403) → 끝난 면접·평가가 끝난 리뷰·평가 중인 리뷰(409 ``이미 리뷰를 제출했어요.``) → 리뷰 형식(400, 위 "리뷰
+형식"의 순서) → 토큰 1개(400) → 같은 회원의 다른 요청 처리 중(409)이다. 상태를 입력보다 먼저 보므로, 평가 중에 다시 내면 내용과 상관없이
+409다. 평가에 실패한 리뷰는 다시 낼 수 있다.
+
+include::{snippetsDir}/code-review-review-submit/http-request.adoc[]
+include::{snippetsDir}/code-review-review-submit/request-headers.adoc[]
+include::{snippetsDir}/code-review-review-submit/path-parameters.adoc[]
+include::{snippetsDir}/code-review-review-submit/request-fields.adoc[]
+include::{snippetsDir}/code-review-review-submit/http-response.adoc[]
+include::{snippetsDir}/code-review-review-submit/curl-request.adoc[]
+
+==== 리뷰 제출 예외 - 이미 낸 리뷰
+
+평가 중이거나 평가가 끝난 리뷰, 끝난 면접에 다시 내면 409다. 면접 조회로 화면을 맞춘다.
+
+include::{snippetsDir}/code-review-review-submit-already-submitted/http-response.adoc[]
+include::{snippetsDir}/code-review-review-submit-already-submitted/response-fields.adoc[]
+
+==== 리뷰 제출 예외 - 리뷰 형식
+
+include::{snippetsDir}/code-review-review-submit-invalid/http-request.adoc[]
+include::{snippetsDir}/code-review-review-submit-invalid/http-response.adoc[]
+include::{snippetsDir}/code-review-review-submit-invalid/response-fields.adoc[]
+
+==== 리뷰 제출 예외 - 토큰 부족
+
+include::{snippetsDir}/code-review-review-submit-not-enough-tokens/http-response.adoc[]
+include::{snippetsDir}/code-review-review-submit-not-enough-tokens/response-fields.adoc[]
+
+==== 리뷰 제출 예외 - 이전 요청 처리 중
+
+include::{snippetsDir}/code-review-review-submit-in-progress/http-response.adoc[]
+include::{snippetsDir}/code-review-review-submit-in-progress/response-fields.adoc[]
+
+=== 리뷰 결과 조회 (폴링)
+
+리뷰 제출이 202를 받은 뒤 1초마다 부른다(최대 30번). 평가가 저장됐으면 Redis 값과 상관없이 ``COMPLETED``와 리뷰 등급
+(``cur_answer_rank``), 첫 꼬리질문(``next_question_id`` = 1, ``next_question``)을 준다. 평가 중이면 ``LLM_PENDING``, 실패했거나 기록이
+없으면 ``LLM_FAILED``다. 리뷰를 내기 전이면 409 ``아직 리뷰를 제출하지 않았어요.``다. 결과가 저장된 뒤에 다시 불러도 그때의 결과가 나온다.
+
+include::{snippetsDir}/code-review-review-result-completed/http-request.adoc[]
+include::{snippetsDir}/code-review-review-result-completed/path-parameters.adoc[]
+include::{snippetsDir}/code-review-review-result-completed/http-response.adoc[]
+include::{snippetsDir}/code-review-review-result-completed/response-fields.adoc[]
+
+==== 리뷰 결과 조회 - 평가 중
+
+include::{snippetsDir}/code-review-review-result-pending/http-response.adoc[]
+include::{snippetsDir}/code-review-review-result-pending/response-fields.adoc[]
+
+==== 리뷰 결과 조회 - 평가 실패
+
+include::{snippetsDir}/code-review-review-result-failed/http-response.adoc[]
+include::{snippetsDir}/code-review-review-result-failed/response-fields.adoc[]
+
+==== 리뷰 결과 조회 예외 - 리뷰를 내기 전
+
+include::{snippetsDir}/code-review-review-result-not-submitted/http-response.adoc[]
+include::{snippetsDir}/code-review-review-result-not-submitted/response-fields.adoc[]
+
+=== 꼬리질문 답변 제출
+
+꼬리질문 단계에서 지금 질문(``cur_question_id``)에 답한다. 응답은 본문 없는 ``202 Accepted``이고, 채점은 서버가 따로 한다. 결과는 아래
+"답변 결과 조회 (폴링)"로 1초마다 조회한다. 3번째 답변의 채점이 저장되면 면접이 끝나고 리포트를 볼 수 있다.
+
+검사 순서는 소유자(404·403) → 끝난 면접(409 ``이미 끝난 면접이에요.``) → 리뷰 단계(409
+``리뷰를 제출하고 평가가 끝난 뒤에 답할 수 있어요.``) → 질문 순번(409 ``지금 질문이 아니에요.``) → 그 질문 채점 중(409
+``이미 답변을 제출했어요.``) → 답변(400) → 토큰 1개(400) → 같은 회원의 다른 요청 처리 중(409)이다.
+
+* ``questionId``는 면접 안 꼬리질문 순번(1~3)이다. 숫자가 아니거나 지난 질문·아직 없는 질문이면 409 ``지금 질문이 아니에요.``다.
+* 답변 본문은 ``{"answer": "..."}``이다. ``answer``가 문자열이 아니거나, 공백만 있거나, 3,000자를 넘으면 400
+  ``답변은 1~3000자로 적어 주세요.``다.
+
+include::{snippetsDir}/code-review-answer-submit/http-request.adoc[]
+include::{snippetsDir}/code-review-answer-submit/request-headers.adoc[]
+include::{snippetsDir}/code-review-answer-submit/path-parameters.adoc[]
+include::{snippetsDir}/code-review-answer-submit/request-fields.adoc[]
+include::{snippetsDir}/code-review-answer-submit/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit/curl-request.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 끝난 면접
+
+include::{snippetsDir}/code-review-answer-submit-finished/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-finished/response-fields.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 리뷰 평가 전
+
+include::{snippetsDir}/code-review-answer-submit-review-not-evaluated/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-review-not-evaluated/response-fields.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 지금 질문이 아님
+
+include::{snippetsDir}/code-review-answer-submit-not-current-question/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-not-current-question/response-fields.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 채점 중
+
+include::{snippetsDir}/code-review-answer-submit-already-submitted/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-already-submitted/response-fields.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 답변 길이
+
+include::{snippetsDir}/code-review-answer-submit-invalid/http-request.adoc[]
+include::{snippetsDir}/code-review-answer-submit-invalid/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-invalid/response-fields.adoc[]
+
+==== 꼬리질문 답변 제출 예외 - 토큰 부족
+
+include::{snippetsDir}/code-review-answer-submit-not-enough-tokens/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-submit-not-enough-tokens/response-fields.adoc[]
+
+=== 답변 결과 조회 (폴링)
+
+답변 제출이 202를 받은 뒤 1초마다 부른다(1·2번째 답변은 최대 30번, 3번째 답변은 최대 90번). 그 질문에 답이 저장됐으면 Redis 값과
+상관없이 ``COMPLETED``와 그 답을 처리한 결과를 준다. 1·2번째 답변이면 ``interview_state``가 ``IN_PROGRESS``이고 다음 꼬리질문
+(``next_question_id``, ``next_question``)이 있다. 3번째 답변이면 ``FINISHED``이고 ``next_question_id``·``next_question``이
+``null``이다(키는 항상 있다). 답이 없는 지금 질문은 채점 중이면 ``LLM_PENDING``, 실패했거나 기록이 없으면 ``LLM_FAILED``다. 숫자가
+아니거나 아직 없는 질문 순번이면 404 ``질문을 찾을 수 없어요.``다. 지난 질문을 다시 불러도 그때의 결과가 나온다.
+
+include::{snippetsDir}/code-review-answer-result-completed/http-request.adoc[]
+include::{snippetsDir}/code-review-answer-result-completed/path-parameters.adoc[]
+include::{snippetsDir}/code-review-answer-result-completed/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-result-completed/response-fields.adoc[]
+
+==== 답변 결과 조회 - 마지막 답변
+
+include::{snippetsDir}/code-review-answer-result-finished/http-response.adoc[]
+
+==== 답변 결과 조회 - 채점 중
+
+include::{snippetsDir}/code-review-answer-result-pending/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-result-pending/response-fields.adoc[]
+
+==== 답변 결과 조회 - 채점 실패
+
+include::{snippetsDir}/code-review-answer-result-failed/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-result-failed/response-fields.adoc[]
+
+==== 답변 결과 조회 예외 - 없는 질문
+
+include::{snippetsDir}/code-review-answer-result-not-found/http-response.adoc[]
+include::{snippetsDir}/code-review-answer-result-not-found/response-fields.adoc[]
+
+=== 리포트
+
+끝난 면접의 리포트다. 마지막 답변을 저장할 때 함께 저장한 값을 조립해 주므로, 답변 결과 조회가 ``COMPLETED``(``FINISHED``)를 준 뒤에는
+바로 볼 수 있다. 면접이 끝나기 전이면 409 ``면접이 끝나야 리포트를 볼 수 있어요.``다.
+
+* ``total_score``(0~100)는 서버가 계산한 리포트 점수다: round(100 × (0.5 × 찾은 핵심 포인트 수 / 핵심 포인트 수 + 0.5 × 등급 평균)).
+  등급은 리뷰 1개와 꼬리질문 답변 3개이고 A 1.0, B 0.75, C 0.5, D 0.25, F 0으로 바꾼다. 랭킹에 더한 등급 점수 합과는 다른 값이다.
+* ``review.answer_rank``는 서버가 판정으로 계산한 리뷰 등급이다. 핵심 포인트를 모두 찾으면 A, 1개 놓치면 B, 2개 놓치면 C, 3개 이상
+  놓치면 D, 하나도 못 찾으면 D(유효한 추가 지적도 없으면 F)이고, 유효한 추가 지적(``VALID_EXTRA``)이 2개 이상이면 한 단계 올린다(A 상한).
+* ``core_points``는 핵심 포인트(번호 순서)다. 줄 범위가 없는 포인트는 ``line_range`` 키가 없다. ``is_found``는 리뷰(코멘트나 총평)가 그
+  포인트를 짚었는지이고, ``matched_comment_ids``는 그 포인트를 짚은 코멘트 번호라 총평에서만 짚었으면 빈 배열이다.
+* ``comment_evaluations``는 ``review.comments``와 같은 순서다. ``verdict``는 ``MATCHED``(핵심 포인트를 짚음), ``VALID_EXTRA``(유효한 추가
+  지적), ``MINOR``(사소한 지적), ``INVALID``(틀리거나 근거가 없는 지적)다.
+* ``user_cur_score``는 면접자의 지금 랭킹 점수, ``user_prev_score``는 이 면접 전 점수(지금 점수 − 이 면접의 등급 점수 합)다. 순위 필드는
+  없다.
+
+include::{snippetsDir}/code-review-report/http-request.adoc[]
+include::{snippetsDir}/code-review-report/request-headers.adoc[]
+include::{snippetsDir}/code-review-report/path-parameters.adoc[]
+include::{snippetsDir}/code-review-report/http-response.adoc[]
+include::{snippetsDir}/code-review-report/response-fields.adoc[]
+
+==== 리포트 예외 - 끝나지 않은 면접
+
+include::{snippetsDir}/code-review-report-not-finished/http-response.adoc[]
+include::{snippetsDir}/code-review-report-not-finished/response-fields.adoc[]
+
 == 답변
 
 === 답변 좋아요 요청
