@@ -171,6 +171,37 @@ class CodeReviewReviewPromptTest {
         );
     }
 
+    // 면접 중에 바로 보이는 글은 꼬리질문뿐이다. 놓친 줄을 설명하는 말("바로" 등)과 결함이 생기는 자리·전제가 노출의 길이었다
+    // (실제 모델 1회차). 질문은 밖에서 본 사건만 주고 끝을 열어 둔다.
+    @Test
+    void 꼬리질문은_빠진_처리를_드러내는_말과_결함의_자리를_쓰지_않는다() {
+        String system = CodeReviewSystemMessages.review(CodeReviewProblemContextFixture.orderService());
+
+        assertAll(
+                () -> assertThat(system).contains("그 줄이 하는 일을 적을 때는 코드에 적힌 동작만 쓰고, \"바로\", "
+                        + "\"곧바로\", \"그대로\", \"~만 하고\", \"확인 없이\", \"하지 않고\"처럼 빠진 처리를 드러내는 말을 "
+                        + "붙이지 않는다."),
+                () -> assertThat(system).contains("결함이 생기는 자리나 결함을 전제로 한 말을 넣지 않는다.",
+                        "\"같은 값을 읽는다\", \"앞 요청이 저장하기 전에 다음 요청이 검사한다\", \"검사를 통과한다\", "
+                                + "\"두 단계 사이\", \"끼어든다\"처럼", "빠진 검사의 이름이나 그 검사가 볼 내용",
+                        "줄 번호와 그 줄에 적힌 동작은 써도 된다.", "그 검사에 걸릴 요청을 보내는 상황으로 묻는다."),
+                () -> assertThat(system).contains("같은 줄을 밖에서 본 다른 상황(누가 언제 어떤 요청을 보내는지, 어느 단계에서 "
+                        + "무엇이 실패하는지) 하나로 다시 묻는다.").doesNotContain("다른 실행 상황"),
+                () -> assertThat(system).contains("\"두 요청은 중복 검사를 어떻게 통과하게 될까요?\"(결함을 전제한 말)",
+                        "(빠진 처리를 드러낸 말)"),
+                () -> assertThat(system).contains("밖에서 본 사건으로만 쓰고")
+        );
+    }
+
+    // 총평에 주제 단어만 늘어놓으면 찾음이 아니다(실제 모델 1회차에서 YES가 나왔다). 코멘트가 짚었어도 총평은 따로 판정한다.
+    @Test
+    void 총평이_주제_단어만_나열하면_found_in_summary는_NO다() {
+        String system = CodeReviewSystemMessages.review(CodeReviewProblemContextFixture.orderService());
+
+        assertThat(system).contains("총평이 어떤 상황에서 무엇이 망가지는지 쓰지 않고 주제 단어만 나열했으면(예: \"트랜잭션과 쿠폰 "
+                + "검증을 봤어요\") 코멘트에서 그 포인트를 짚었더라도 NO다.");
+    }
+
     private static CodeReviewReviewCommand command(List<Comment> comments, String summary) {
         return new CodeReviewReviewCommand(7L, CodeReviewProblemContextFixture.orderService(), comments, summary);
     }

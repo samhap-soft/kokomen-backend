@@ -158,10 +158,11 @@ class CodeReviewReviewOutputReaderTest {
         );
     }
 
-    // 맞는 지적이지만 핵심 포인트에 묶지 못한 코멘트다(실제 모델 점검의 코멘트 30개 리뷰에서 나왔다). 응답 전체를 버리면 같은 리뷰를
-    // 다시 내도 다시 실패할 수 있어, VALID_EXTRA로 바꾸고 WARN을 남긴다. 이 코멘트는 어느 핵심 포인트도 찾음으로 만들지 않는다.
+    // 핵심 포인트에 묶지 못한 MATCHED다(실제 모델 점검의 코멘트 30개 리뷰에서 나왔다). 응답 전체를 버리면 같은 리뷰를 다시 내도 다시
+    // 실패할 수 있어 판정을 바꾸고 WARN을 남긴다. 가산점(유효 추가 지적 2개 이상이면 한 단계 위)과 하나도 못 찾았을 때의 D/F 구분에
+    // 넣지 않도록 보수적으로 MINOR로 바꾸고, 이 코멘트는 어느 핵심 포인트도 찾음으로 만들지 않는다.
     @Test
-    void MATCHED인데_핵심_포인트_번호가_없으면_VALID_EXTRA로_바꾸고_WARN을_남긴다() {
+    void MATCHED인데_핵심_포인트_번호가_없으면_MINOR로_바꾸고_WARN을_남긴다() {
         CodeReviewReviewEvaluation evaluation = read(POINTS, COMMENTS.replace(
                 "\"comment_id\": 1, \"verdict\": \"MATCHED\", \"matched_point_ids\": [3]",
                 "\"comment_id\": 1, \"verdict\": \"MATCHED\", \"matched_point_ids\": []"), TAIL);
@@ -169,15 +170,15 @@ class CodeReviewReviewOutputReaderTest {
         assertAll(
                 () -> assertThat(evaluation.comments().get(0))
                         .extracting(CommentResult::commentNo, CommentResult::verdict, CommentResult::matchedPointNos)
-                        .containsExactly(1, CodeReviewCommentVerdict.VALID_EXTRA, List.of()),
+                        .containsExactly(1, CodeReviewCommentVerdict.MINOR, List.of()),
                 () -> assertThat(evaluation.points())
                         .extracting(PointResult::pointNo, PointResult::found)
                         .containsExactly(tuple(1, true), tuple(2, false), tuple(3, false)),
-                () -> assertThat(evaluation.validExtraCount()).isEqualTo(2),
-                () -> assertThat(evaluation.rank()).isEqualTo(AnswerRank.B),
+                () -> assertThat(evaluation.validExtraCount()).isEqualTo(1),
+                () -> assertThat(evaluation.rank()).isEqualTo(AnswerRank.C),
                 () -> assertThat(readerLogs.list).singleElement().satisfies(event -> {
                     assertThat(event.getLevel()).isEqualTo(Level.WARN);
-                    assertThat(event.getFormattedMessage()).contains("commentNo: 1", "VALID_EXTRA");
+                    assertThat(event.getFormattedMessage()).contains("commentNo: 1", "MINOR");
                 })
         );
     }

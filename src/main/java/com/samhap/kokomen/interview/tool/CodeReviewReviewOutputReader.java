@@ -28,8 +28,9 @@ import tools.jackson.databind.JsonNode;
  *     <li>verdict는 네 가지 이름 그대로(대소문자 구분)여야 한다. 도구 스키마의 enum은 모델에 대한 지시일 뿐이라 다시 본다.</li>
  *     <li>MATCHED의 matched_point_ids에 모르는 번호가 있으면 실패다. 겹친 번호는 하나로 줄이고 오름차순으로 둔다.</li>
  *     <li>MATCHED가 아니면 matched_point_ids를 값과 상관없이 비운다(보정, WARN 한 줄).</li>
- *     <li>MATCHED인데 matched_point_ids가 비면 VALID_EXTRA로 바꾼다(보정, WARN 한 줄). 맞는 지적이지만 핵심 포인트에 묶지 못한
- *     코멘트로 본다. 응답 전체를 버리면 같은 리뷰를 다시 내도 다시 실패할 수 있다(실제 모델 점검의 코멘트 30개 리뷰).</li>
+ *     <li>MATCHED인데 matched_point_ids가 비면 MINOR로 바꾼다(보정, WARN 한 줄). 핵심 포인트에 묶지 못한 판정이라 등급의
+ *     가산점(유효한 추가 지적 2개 이상이면 한 단계 위)과 하나도 못 찾았을 때의 D/F 구분에 넣지 않도록 보수적으로 본다. 응답 전체를
+ *     버리면 같은 리뷰를 다시 내도 다시 실패할 수 있다(실제 모델 점검의 코멘트 30개 리뷰). 판정 이유는 LLM이 쓴 그대로 둔다.</li>
  *     <li>총평이 비었는데 found_in_summary가 YES면 실패다.</li>
  *     <li>reason·answer_feedback·next_question이 비면 실패이고, next_question이 질문 컬럼 한도를 넘어도 실패다.</li>
  * </ul>
@@ -129,9 +130,9 @@ public final class CodeReviewReviewOutputReader {
         List<Integer> matchedPointNos = readMatchedPointNos(element, pointNos);
         String reason = requiredText(element, CodeReviewToolSchemas.REASON_FIELD);
         if (matchedPointNos.isEmpty()) {
-            log.warn("코드 리뷰 코멘트 판정이 MATCHED인데 핵심 포인트 번호가 없어 VALID_EXTRA로 바꿉니다. interviewId: {}, "
+            log.warn("코드 리뷰 코멘트 판정이 MATCHED인데 핵심 포인트 번호가 없어 MINOR로 바꿉니다. interviewId: {}, "
                     + "commentNo: {}", interviewId, commentNo);
-            return new CommentResult(commentNo, CodeReviewCommentVerdict.VALID_EXTRA, List.of(), reason);
+            return new CommentResult(commentNo, CodeReviewCommentVerdict.MINOR, List.of(), reason);
         }
         return new CommentResult(commentNo, verdict, matchedPointNos, reason);
     }

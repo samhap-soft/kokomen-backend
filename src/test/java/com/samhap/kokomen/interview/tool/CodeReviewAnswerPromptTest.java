@@ -51,6 +51,8 @@ class CodeReviewAnswerPromptTest {
                 () -> assertThat(end).contains("<rubric total_points=\"6\">", "<answer_feedback_rules>"),
                 () -> assertThat(answer).contains("짚지 못한 핵심 포인트는 rank와 상관없이 무엇이 잘못됐는지, 그 결과, 고치는 "
                         + "방법, 답변의 판단이 왜 틀렸는지를 쓰지 않는다"),
+                () -> assertThat(answer).contains("빠진 처리를 드러내는 말을 붙이지 않는다.",
+                        "결함이 생기는 자리나 결함을 전제로 한 말을 넣지 않는다."),
                 () -> assertThat(end).contains("짚지 못한 핵심 포인트는 rank와 상관없이 무엇이 잘못됐는지, 그 결과, 고치는 "
                         + "방법, 답변의 판단이 왜 틀렸는지를 쓰지 않는다")
         );
