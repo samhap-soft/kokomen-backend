@@ -27,6 +27,7 @@ import tools.jackson.databind.ObjectMapper;
 class CodeReviewMockContractTest extends BaseControllerTest {
 
     private static final String INTERVIEW_URL = "/api/v1/interviews/code-review/{interviewId}";
+    private static final String REVIEW_URL = "/api/v1/interviews/code-review/{interviewId}/review";
     private static final String FAILED_REVIEW_SUMMARY = "[평가 실패 시연]";
     // 면접 조회에서 목과 값까지 같아야 하는 자리. interview_id만 뺀다.
     private static final Set<String> INTERVIEW_EXACT_PATHS = Set.of(
@@ -38,6 +39,9 @@ class CodeReviewMockContractTest extends BaseControllerTest {
             "prev_questions_and_answers[].question_id", "prev_questions_and_answers[].question",
             "prev_questions_and_answers[].answer",
             "cur_question_count", "max_question_count", "cur_answer_proceed_state");
+    // 폴링 응답은 모든 값이 목과 같아야 한다(리뷰 등급은 같은 판정으로 서버가 계산한 값이다).
+    private static final Set<String> STEP_RESULT_EXACT_PATHS = Set.of(
+            "proceed_state", "interview_state", "stage", "cur_answer_rank", "next_question_id", "next_question");
 
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
@@ -111,6 +115,39 @@ class CodeReviewMockContractTest extends BaseControllerTest {
         Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
 
         assertInterviewMatches("interview-finished", interviewId);
+    }
+
+    @Test
+    void 리뷰_평가_중_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        stateStore.markPending(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+
+        assertStepResultMatches("review-result-pending", REVIEW_URL, interviewId);
+    }
+
+    @Test
+    void 리뷰_평가_실패_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveSubmittedReview(member, FAILED_REVIEW_SUMMARY).getInterview()
+                .getId();
+        stateStore.markFailed(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+
+        assertStepResultMatches("review-result-failed", REVIEW_URL, interviewId);
+    }
+
+    @Test
+    void 리뷰_평가_완료_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+
+        assertStepResultMatches("review-result-completed", REVIEW_URL, interviewId);
+    }
+
+    private void assertStepResultMatches(String fixtureName, String url, Object... uriVariables) throws Exception {
+        JsonNode actual = readBody(mockMvc.perform(get(url, uriVariables).session(session))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+
+        assertThat(CodeReviewMockContract.differences(CodeReviewMockContract.read(fixtureName), actual,
+                STEP_RESULT_EXACT_PATHS)).isEmpty();
     }
 
     private void assertInterviewMatches(String fixtureName, Long interviewId) throws Exception {

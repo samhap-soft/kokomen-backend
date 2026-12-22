@@ -4,6 +4,7 @@ package com.samhap.kokomen.global;
 import com.samhap.kokomen.auth.external.GoogleOAuthClient;
 import com.samhap.kokomen.auth.external.KakaoOAuthClient;
 import com.samhap.kokomen.interview.external.AnswerFeedbackBedrockClient;
+import com.samhap.kokomen.interview.external.CodeReviewBedrockClient;
 import com.samhap.kokomen.interview.external.InterviewProceedBedrockClient;
 import com.samhap.kokomen.interview.external.SupertoneClient;
 import com.samhap.kokomen.interview.external.SystemDesignAnswerBedrockClient;
@@ -64,6 +65,8 @@ public abstract class BaseTest {
     protected SystemDesignRequirementBedrockClient systemDesignRequirementBedrockClient;
     @MockitoBean
     protected SystemDesignAnswerBedrockClient systemDesignAnswerBedrockClient;
+    @MockitoBean
+    protected CodeReviewBedrockClient codeReviewBedrockClient;
     @MockitoSpyBean
     protected RedisTemplate<String, Object> redisTemplate;
     @MockitoSpyBean

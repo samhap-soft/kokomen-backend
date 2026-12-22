@@ -38,6 +38,9 @@ public final class BedrockConversePropertiesFixture {
                 KEY_PREFIX + "system-design-requirement-max-tokens=" + properties.systemDesignRequirementMaxTokens(),
                 KEY_PREFIX + "system-design-answer-max-tokens=" + properties.systemDesignAnswerMaxTokens(),
                 KEY_PREFIX + "system-design-end-max-tokens=" + properties.systemDesignEndMaxTokens(),
+                KEY_PREFIX + "code-review-review-max-tokens=" + properties.codeReviewReviewMaxTokens(),
+                KEY_PREFIX + "code-review-answer-max-tokens=" + properties.codeReviewAnswerMaxTokens(),
+                KEY_PREFIX + "code-review-end-max-tokens=" + properties.codeReviewEndMaxTokens(),
         };
     }
 
@@ -55,6 +58,9 @@ public final class BedrockConversePropertiesFixture {
         private int systemDesignRequirementMaxTokens = 1024;
         private int systemDesignAnswerMaxTokens = 2048;
         private int systemDesignEndMaxTokens = 3200;
+        private int codeReviewReviewMaxTokens = 4096;
+        private int codeReviewAnswerMaxTokens = 2048;
+        private int codeReviewEndMaxTokens = 3072;
 
         private Builder() {
         }
@@ -119,11 +125,27 @@ public final class BedrockConversePropertiesFixture {
             return this;
         }
 
+        public Builder codeReviewReviewMaxTokens(int codeReviewReviewMaxTokens) {
+            this.codeReviewReviewMaxTokens = codeReviewReviewMaxTokens;
+            return this;
+        }
+
+        public Builder codeReviewAnswerMaxTokens(int codeReviewAnswerMaxTokens) {
+            this.codeReviewAnswerMaxTokens = codeReviewAnswerMaxTokens;
+            return this;
+        }
+
+        public Builder codeReviewEndMaxTokens(int codeReviewEndMaxTokens) {
+            this.codeReviewEndMaxTokens = codeReviewEndMaxTokens;
+            return this;
+        }
+
         public BedrockConverseProperties build() {
             return new BedrockConverseProperties(modelId, proceedMaxTokens, endMaxTokens, answerFeedbackMaxTokens,
                     resumeQuestionMaxTokens, resumeEvaluationMaxTokens, evaluationTemperature, generationTemperature,
                     feedbackTemperature, systemDesignRequirementMaxTokens, systemDesignAnswerMaxTokens,
-                    systemDesignEndMaxTokens);
+                    systemDesignEndMaxTokens, codeReviewReviewMaxTokens, codeReviewAnswerMaxTokens,
+                    codeReviewEndMaxTokens);
         }
     }
 }

@@ -8,14 +8,17 @@ import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.interview.service.CodeReviewInterviewFacadeService;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewStartResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepResultResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import tools.jackson.databind.JsonNode;
 
 @RequiredArgsConstructor
 @RequestMapping("/api/v1/interviews/code-review")
@@ -40,6 +43,27 @@ public class CodeReviewInterviewController {
     ) {
         return ResponseEntity.ok(
                 codeReviewInterviewFacadeService.findInterview(parseInterviewId(interviewId), memberAuth));
+    }
+
+    // 평가는 워커가 하고 결과는 리뷰 결과 조회로 폴링한다. 토큰은 평가가 저장된 뒤에 차감한다.
+    // 본문은 목처럼 값의 타입까지 보고 문구를 정하려고 JSON 그대로 받는다. 본문이 없으면 상태 검사 뒤 형식 오류(400)다.
+    @PostMapping("/{interviewId}/review")
+    public ResponseEntity<Void> submitReview(
+            @Authentication MemberAuth memberAuth,
+            @PathVariable String interviewId,
+            @RequestBody(required = false) JsonNode request
+    ) {
+        codeReviewInterviewFacadeService.submitReview(parseInterviewId(interviewId), request, memberAuth);
+        return ResponseEntity.accepted().build();
+    }
+
+    @GetMapping("/{interviewId}/review")
+    public ResponseEntity<CodeReviewStepResultResponse> findReviewResult(
+            @Authentication MemberAuth memberAuth,
+            @PathVariable String interviewId
+    ) {
+        return ResponseEntity.ok(
+                codeReviewInterviewFacadeService.findReviewResult(parseInterviewId(interviewId), memberAuth));
     }
 
     // 면접을 가리키지 못하는 경로 값(숫자가 아님, 빈 값, long 범위 밖)은 잘못된 입력(400)이 아니라 없는 면접(404)으로 답한다.
