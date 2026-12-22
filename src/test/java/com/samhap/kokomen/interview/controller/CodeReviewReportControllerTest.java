@@ -102,10 +102,10 @@ class CodeReviewReportControllerTest extends BaseControllerTest {
                                 fieldWithPath("core_points[].kind").description("종류 (BUG: 버그, IMPROVEMENT: 개선점)"),
                                 fieldWithPath("core_points[].line_range").type(JsonFieldType.OBJECT).optional()
                                         .description("그 문제가 드러나는 대표 줄 범위. 줄 범위가 없는 포인트는 키가 없다"),
-                                fieldWithPath("core_points[].line_range.start_line").type(JsonFieldType.NUMBER).optional()
-                                        .description("시작 줄"),
-                                fieldWithPath("core_points[].line_range.end_line").type(JsonFieldType.NUMBER).optional()
-                                        .description("끝 줄(포함)"),
+                                fieldWithPath("core_points[].line_range.start_line")
+                                        .type(JsonFieldType.NUMBER).optional().description("시작 줄"),
+                                fieldWithPath("core_points[].line_range.end_line")
+                                        .type(JsonFieldType.NUMBER).optional().description("끝 줄(포함)"),
                                 fieldWithPath("core_points[].description").description("핵심 포인트 설명"),
                                 fieldWithPath("core_points[].is_found").description("리뷰(코멘트나 총평)가 이 포인트를 짚었는지"),
                                 fieldWithPath("core_points[].matched_comment_ids")

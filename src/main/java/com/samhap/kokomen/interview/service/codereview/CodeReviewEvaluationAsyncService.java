@@ -15,7 +15,8 @@ import org.springframework.stereotype.Service;
  * 코드 리뷰 평가 워커(리뷰 평가, 꼬리질문 답변 채점). 시스템 설계 채점 워커와 같은 규칙이다. 요청 스레드는 평가 상태를 LLM_PENDING으로
  * 두고 작업을 맡긴 뒤 바로 돌아간다(202). 워커는 트랜잭션 밖에서 LLM을 부르고, 다른 빈의 트랜잭션으로 저장·차감한 뒤 COMPLETED를 쓴다.
  * 어떤 예외든 LLM_FAILED로 끝나며 그때는 평가 결과를 저장·차감하지 않는다(리뷰 제출본은 준비할 때 이미 저장돼 다시 낼 때 쓴다).
- * 저장 커밋 뒤 COMPLETED 기록만 실패한 경우는 결과가 남고, 폴링이 DB를 먼저 봐 COMPLETED를 준다. 진행 락은 제출이 실패하면 제출
+ * 저장 커밋 뒤 COMPLETED 기록만 실패한 경우는 결과가 남고, 폴링이 DB를 먼저 봐 COMPLETED를 준다. 평가하는 동안 리뷰를 다시 내 버린
+ * 평가({@link CodeReviewStaleEvaluationException})는 새 제출본의 평가 상태를 덮지 않도록 LLM_FAILED를 남기지 않는다. 진행 락은 제출이 실패하면 제출
  * 스레드가, 제출에 성공하면 워커의 finally가 한 번 푼다. LLM_FAILED를 남길 때마다 그 단계의 연속 실패 횟수를 세고, 저장하면 지운다.
  *
  * <p>실행기와 진행 락은 시스템 설계와 같은 것(bedrockFlowCallbackExecutor, 회원 단위 진행 락)을 쓴다. draft의 command에는 핵심 포인트가
@@ -99,6 +100,10 @@ public class CodeReviewEvaluationAsyncService {
             evaluation.run();
             failureCounter.clear(interviewId, step);
             stateStore.markCompleted(interviewId, step);
+        } catch (CodeReviewStaleEvaluationException e) {
+            // 평가하는 동안 다시 낸 리뷰가 있다. 평가 상태와 실패 횟수는 새 제출본의 것이라 건드리지 않는다.
+            log.warn("다시 낸 리뷰라 앞 평가를 버립니다 - interviewId: {}, step: {}, memberId: {}", interviewId, step,
+                    memberId);
         } catch (Exception e) {
             log.error("코드 리뷰 평가 실패 - interviewId: {}, step: {}, memberId: {}", interviewId, step, memberId, e);
             markFailedQuietly(interviewId, step, memberId);

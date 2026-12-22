@@ -12,6 +12,7 @@ import static org.mockito.BDDMockito.willThrow;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ConflictException;
+import com.samhap.kokomen.global.exception.ForbiddenException;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.exception.ServiceUnavailableException;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
@@ -306,6 +307,24 @@ class CodeReviewAnswerServiceTest extends BaseTest {
                     .isInstanceOf(NotFoundException.class)
                     .hasMessage("질문을 찾을 수 없어요.");
         }
+    }
+
+    // 목과 같이 면접(404)과 소유자(403)를 질문 순번보다 먼저 본다. 숫자가 아닌 순번(null)도 그 뒤에 404 "질문을 찾을 수 없어요."다.
+    @Test
+    void 숫자가_아닌_순번이어도_면접과_소유자를_먼저_본다() {
+        // given
+        Member member = saveMember(1);
+        Member other = saveMember(1);
+        Long followUpId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+
+        // when & then
+        assertAll(
+                () -> assertThatThrownBy(() -> answerService.findAnswerResult(followUpId + 1000, member.getId(), null))
+                        .isInstanceOf(NotFoundException.class)
+                        .hasMessage("면접을 찾을 수 없어요."),
+                () -> assertThatThrownBy(() -> answerService.findAnswerResult(followUpId, other.getId(), null))
+                        .isInstanceOf(ForbiddenException.class)
+        );
     }
 
     private void assertConflict(Long interviewId, Member member, Integer questionOrder, String message) {

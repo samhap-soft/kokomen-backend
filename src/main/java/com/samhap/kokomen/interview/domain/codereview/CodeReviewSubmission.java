@@ -13,6 +13,7 @@ import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignText;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -102,7 +103,12 @@ public record CodeReviewSubmission(
         if (line == null || !line.isNumber()) {
             return null;
         }
-        BigDecimal value = line.decimalValue();
+        // 1e400처럼 double을 넘는 값은 Infinity로 읽혀 BigDecimal로 바꿀 수 없다(빈 값). JS의 Number.isInteger(Infinity)도 false다.
+        Optional<BigDecimal> decimal = line.decimalValueOpt();
+        if (decimal.isEmpty()) {
+            return null;
+        }
+        BigDecimal value = decimal.get();
         if (value.stripTrailingZeros().scale() > 0
                 || value.compareTo(FIRST_LINE) < 0 || value.compareTo(BigDecimal.valueOf(lineCount)) > 0) {
             return null;

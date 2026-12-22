@@ -219,17 +219,17 @@ public class CodeReviewAnswerService {
     /**
      * 그 질문에 답이 저장돼 있으면 Redis 값과 상관없이 COMPLETED와 그 답을 처리한 결과를 준다(워커는 저장을 커밋한 뒤에 Redis를 바꾸므로
      * DB가 먼저다). 답이 없으면 지금 질문이고, 채점 중이면 LLM_PENDING, 실패했거나 기록이 없으면 LLM_FAILED다(목과 같다).
-     * 질문 순번을 숫자로 바꾸지 못했으면(null) 경로 값 오류라 소유자 검사보다 먼저 없는 질문으로 알린다.
+     * 목과 같이 면접(404)과 소유자(403)를 먼저 보고, 질문 순번을 숫자로 바꾸지 못했으면(null) 없는 질문으로 알린다.
      *
      * @throws NotFoundException 그 순번의 질문이 아직 없다(순번이 null인 경우 포함)
      * @throws com.samhap.kokomen.global.exception.ServiceUnavailableException 채점 상태(Redis)를 읽지 못했으면 503
      */
     @Transactional(readOnly = true)
     public CodeReviewStepResultResponse findAnswerResult(Long interviewId, Long memberId, Integer questionOrder) {
+        CodeReviewInterview codeReviewInterview = codeReviewInterviewService.readOwnedInterview(interviewId, memberId);
         if (questionOrder == null) {
             throw new NotFoundException(QUESTION_NOT_FOUND.getMessage());
         }
-        CodeReviewInterview codeReviewInterview = codeReviewInterviewService.readOwnedInterview(interviewId, memberId);
         CodeReviewQuestion question = questionRepository
                 .findByCodeReviewInterviewAndQuestionOrder(codeReviewInterview, questionOrder)
                 .orElseThrow(() -> new NotFoundException(QUESTION_NOT_FOUND.getMessage()));

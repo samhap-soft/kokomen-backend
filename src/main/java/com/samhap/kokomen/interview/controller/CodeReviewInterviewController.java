@@ -97,7 +97,8 @@ public class CodeReviewInterviewController {
             @Authentication MemberAuth memberAuth,
             @PathVariable String interviewId
     ) {
-        return ResponseEntity.ok(codeReviewInterviewFacadeService.findReport(parseInterviewId(interviewId), memberAuth));
+        return ResponseEntity.ok(
+                codeReviewInterviewFacadeService.findReport(parseInterviewId(interviewId), memberAuth));
     }
 
     // 면접을 가리키지 못하는 경로 값(숫자가 아님, 빈 값, long 범위 밖)은 잘못된 입력(400)이 아니라 없는 면접(404)으로 답한다.

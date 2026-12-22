@@ -130,6 +130,9 @@ class CodeReviewSubmissionTest {
             "{\"end_line\": 3, \"body\": \"본문\"}",
             "{\"start_line\": 3, \"body\": \"본문\"}",
             "{\"start_line\": 1e20, \"end_line\": 3, \"body\": \"본문\"}",
+            "{\"start_line\": 1e400, \"end_line\": 3, \"body\": \"본문\"}",
+            "{\"start_line\": -1e400, \"end_line\": 3, \"body\": \"본문\"}",
+            "{\"start_line\": 1, \"end_line\": 1e400, \"body\": \"본문\"}",
             "{\"start_line\": -1, \"end_line\": 3, \"body\": \"본문\"}",
             "{\"start_line\": 0, \"end_line\": 0, \"body\": \"\"}"
     })

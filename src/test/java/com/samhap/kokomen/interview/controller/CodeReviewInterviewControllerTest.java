@@ -43,11 +43,13 @@ import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.restdocs.payload.FieldDescriptor;
 import org.springframework.restdocs.payload.JsonFieldType;
 import org.springframework.restdocs.payload.ResponseFieldsSnippet;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -174,6 +176,31 @@ class CodeReviewInterviewControllerTest extends BaseControllerTest {
         mockMvc.perform(get(INTERVIEW_URL, interviewId))
                 .andExpect(status().isUnauthorized());
         assertThat(interviewRepository.count()).isEqualTo(interviewCount);
+    }
+
+    // 문서는 모든 코드 리뷰 API가 로그인하지 않으면 401이라고 하고, 프론트는 401이면 로그인 화면으로 보낸다.
+    @Test
+    void 리뷰와_답변과_리포트도_로그인하지_않으면_401() throws Exception {
+        // given
+        Long interviewId = interviewTestSupport.saveInterview(saveMember()).getInterview().getId();
+        String reviewBody = "{\"comments\": [], \"summary\": \"총평이에요.\"}";
+        String answerBody = "{\"answer\": \"답변이에요.\"}";
+
+        // when & then
+        for (MockHttpServletRequestBuilder request : List.of(
+                post(INTERVIEW_URL + "/review", interviewId)
+                        .contentType(MediaType.APPLICATION_JSON).content(reviewBody),
+                get(INTERVIEW_URL + "/review", interviewId),
+                post(INTERVIEW_URL + "/questions/{questionId}/answers", interviewId, 1)
+                        .contentType(MediaType.APPLICATION_JSON).content(answerBody),
+                get(INTERVIEW_URL + "/questions/{questionId}", interviewId, 1),
+                get(INTERVIEW_URL + "/report", interviewId))) {
+            mockMvc.perform(request)
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.message").value("로그인이 필요합니다"));
+        }
+        assertThat(codeReviewInterviewRepository.findByInterviewId(interviewId).orElseThrow().isReviewSubmitted())
+                .isFalse();
     }
 
     @Test

@@ -246,7 +246,8 @@ class ApiResponseJsonCharacterizationTest extends BaseTest {
                 {"id":2,"kind":"IMPROVEMENT","description":"구조 개선","is_found":false,"matched_comment_ids":[]}],\
                 "comment_evaluations":[{"comment_id":2,"verdict":"MATCHED","matched_point_ids":[1],"reason":"짚었어요."}],\
                 "core_found_count":1,"core_total_count":2,"extra_valid_count":0,\
-                "feedbacks":[{"question_id":1,"question":"질문","answer":"답변","answer_rank":"C","answer_feedback":"피드백"}],\
+                "feedbacks":[{"question_id":1,"question":"질문","answer":"답변",\
+                "answer_rank":"C","answer_feedback":"피드백"}],\
                 "user_cur_score":110,"user_prev_score":100}""");
     }
 

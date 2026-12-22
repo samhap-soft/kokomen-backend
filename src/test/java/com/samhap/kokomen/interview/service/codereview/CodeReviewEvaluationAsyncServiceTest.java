@@ -169,6 +169,32 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         );
     }
 
+    // 평가하는 동안(락과 평가 상태가 TTL로 풀린 뒤) 리뷰를 다시 냈으면 앞 평가는 버린다. 평가 상태와 실패 횟수는 새 제출본의 것이라,
+    // LLM_FAILED로 덮으면 새 제출본을 평가하는 중에도 화면이 실패로 바뀐다.
+    @Test
+    void 다시_낸_리뷰의_앞_평가는_버리고_평가_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        ReviewDraft staleDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+                CodeReviewInterviewTestSupport.REVIEW_COMMENTS, "다시 낸 총평"));
+        given(codeReviewBedrockClient.evaluateReview(any())).willReturn(CodeReviewEvaluationFixture.review());
+
+        // when
+        asyncService.submitReview(staleDraft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(readStateValue(interviewId)).isEqualTo("LLM_PENDING"),
+                () -> assertThat(failCountExists(interviewId)).isFalse(),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
     // 큐가 가득 차 실행기가 거절하면 워커가 돌지 않는다. 제출 스레드가 실패를 기록하고 락을 푼다(예외는 던지지 않는다).
     @Test
     void 실행기가_거절하면_LLM_FAILED를_남기고_락을_푼다() {

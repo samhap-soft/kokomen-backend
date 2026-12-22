@@ -11,6 +11,7 @@ import com.samhap.kokomen.interview.domain.codereview.CodeReviewCorePointResult;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewQuestion;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewSubmission;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewSubmission.Comment;
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewReviewEvaluation;
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewReviewEvaluation.CommentResult;
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewReviewEvaluation.PointResult;
@@ -26,8 +27,10 @@ import com.samhap.kokomen.interview.tool.CodeReviewReviewCommand;
 import com.samhap.kokomen.interview.tool.InterviewProceedState;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import jakarta.persistence.EntityManager;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
@@ -119,23 +122,35 @@ public class CodeReviewReviewService {
         chargeToken(draft.memberId());
     }
 
-    // 저장된 제출본의 코멘트 번호가 평가한 제출본과 다르면(그 사이에 다시 냈다) 아무것도 저장하지 않고 실패한다.
     private void saveCommentVerdicts(CodeReviewInterview codeReviewInterview, ReviewDraft draft,
                                      CodeReviewReviewEvaluation evaluation) {
         List<CodeReviewComment> comments =
                 commentRepository.findByCodeReviewInterviewOrderByStartLineAscCommentNoAsc(codeReviewInterview);
-        List<Integer> savedCommentNos = comments.stream()
-                .map(CodeReviewComment::getCommentNo)
-                .sorted()
-                .toList();
-        if (!savedCommentNos.equals(draft.command().commentNos())) {
-            throw new IllegalStateException("평가한 리뷰와 저장된 리뷰의 코멘트가 다릅니다. interviewId: " + draft.interviewId());
-        }
+        validateEvaluatedSubmission(codeReviewInterview, comments, draft);
         Map<Integer, CommentResult> resultByCommentNo = evaluation.comments().stream()
                 .collect(Collectors.toMap(CommentResult::commentNo, Function.identity()));
         for (CodeReviewComment comment : comments) {
             CommentResult result = resultByCommentNo.get(comment.getCommentNo());
             comment.evaluate(result.verdict(), result.matchedPointNos(), result.reason());
+        }
+    }
+
+    /**
+     * 저장된 제출본이 평가한 제출본과 다르면(그 사이에 다시 냈다) 아무것도 저장하지 않고 실패한다. 코멘트 번호만 보면 안 된다: 프론트는 면접
+     * 조회의 코멘트(시작 줄 순서)를 다시 내고 서버는 그 순서로 번호를 다시 붙여, 코멘트 수가 같아도 번호마다 다른 코멘트일 수 있다.
+     * 그래서 코멘트(번호·줄 범위·본문)와 총평(found_in_summary의 근거)을 모두 비교한다.
+     */
+    private static void validateEvaluatedSubmission(CodeReviewInterview codeReviewInterview,
+                                                    List<CodeReviewComment> comments, ReviewDraft draft) {
+        List<Comment> savedComments = comments.stream()
+                .map(comment -> new Comment(comment.getCommentNo(), comment.getStartLine(), comment.getEndLine(),
+                        comment.getBody()))
+                .sorted(Comparator.comparingInt(Comment::commentNo))
+                .toList();
+        if (!savedComments.equals(draft.command().comments())
+                || !Objects.equals(codeReviewInterview.getReviewSummary(), draft.command().summary())) {
+            throw new CodeReviewStaleEvaluationException("평가한 리뷰와 저장된 리뷰가 다릅니다. interviewId: "
+                    + draft.interviewId());
         }
     }
 

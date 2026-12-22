@@ -39,7 +39,9 @@ import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.client.codec.StringCodec;
@@ -269,8 +271,71 @@ class CodeReviewReviewServiceTest extends BaseTest {
 
         // when & then
         assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
-                .isInstanceOf(IllegalStateException.class);
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
         assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.REVIEW);
+    }
+
+    // 프론트의 다시 제출은 면접 조회의 코멘트를 시작 줄 순서로 보내고 서버는 그 순서로 번호를 다시 붙인다. 코멘트 수가 같아도 번호마다
+    // 다른 코멘트라, 앞 평가의 판정을 번호로 붙이면 판정이 엉뚱한 코멘트에 간다.
+    @Test
+    void 같은_수의_코멘트를_다른_순서로_다시_냈으면_앞_평가를_저장하지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+                renumberByStartLine(CodeReviewInterviewTestSupport.REVIEW_COMMENTS),
+                CodeReviewInterviewTestSupport.REVIEW_SUMMARY));
+
+        // when & then
+        assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        CodeReviewInterview reloaded = reloadInterview(interviewId);
+        assertAll(
+                () -> assertThat(reloaded.getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(reloadComments(interviewId)).noneMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(corePointResultRepository.findByCodeReviewInterview(reloaded)).isEmpty(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    // found_in_summary는 총평으로 판정하므로 총평이 바뀐 제출본에도 앞 평가를 붙이지 않는다.
+    @Test
+    void 총평만_바꿔_다시_냈어도_앞_평가를_저장하지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        reviewService.prepare(interviewId, member.getId(), new CodeReviewSubmission(
+                CodeReviewInterviewTestSupport.REVIEW_COMMENTS, "다시 낸 총평"));
+
+        // when & then
+        assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
+                .isInstanceOf(CodeReviewStaleEvaluationException.class);
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    // 글과 순서가 그대로인 제출본이면 앞 평가가 그 제출본의 평가이므로 저장한다.
+    @Test
+    void 같은_제출본을_같은_순서로_다시_냈으면_앞_평가를_저장한다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+
+        // when
+        reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review());
+
+        // then
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
+                () -> assertThat(reloadComments(interviewId)).allMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(readTokenCount(member)).isZero()
+        );
     }
 
     @Test
@@ -365,6 +430,17 @@ class CodeReviewReviewServiceTest extends BaseTest {
 
     private List<CodeReviewComment> reloadComments(Long interviewId) {
         return commentRepository.findByCodeReviewInterviewOrderByStartLineAscCommentNoAsc(reloadInterview(interviewId));
+    }
+
+    // 면접 조회가 주는 순서(시작 줄, 그다음 번호)로 다시 내면 서버가 그 순서로 1부터 번호를 다시 붙인다.
+    private static List<Comment> renumberByStartLine(List<Comment> comments) {
+        List<Comment> sorted = comments.stream()
+                .sorted(Comparator.comparingInt(Comment::startLine).thenComparingInt(Comment::commentNo))
+                .toList();
+        return IntStream.range(0, sorted.size())
+                .mapToObj(index -> new Comment(index + 1, sorted.get(index).startLine(), sorted.get(index).endLine(),
+                        sorted.get(index).body()))
+                .toList();
     }
 
     private Member saveMember(int freeTokenCount) {
