@@ -30,6 +30,7 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     private static final String REVIEW_URL = "/api/v1/interviews/code-review/{interviewId}/review";
     private static final String ANSWER_RESULT_URL =
             "/api/v1/interviews/code-review/{interviewId}/questions/{questionId}";
+    private static final String REPORT_URL = "/api/v1/interviews/code-review/{interviewId}/report";
     private static final String FAILED_REVIEW_SUMMARY = "[평가 실패 시연]";
     // 면접 조회에서 목과 값까지 같아야 하는 자리. interview_id만 뺀다.
     private static final Set<String> INTERVIEW_EXACT_PATHS = Set.of(
@@ -44,6 +45,20 @@ class CodeReviewMockContractTest extends BaseControllerTest {
     // 폴링 응답은 모든 값이 목과 같아야 한다(리뷰 등급은 같은 판정으로 서버가 계산한 값이다).
     private static final Set<String> STEP_RESULT_EXACT_PATHS = Set.of(
             "proceed_state", "interview_state", "stage", "cur_answer_rank", "next_question_id", "next_question");
+
+    // 리포트에서 목과 값까지 같아야 하는 자리. 점수(목은 등급 평균, 백엔드는 발견률 + 등급 평균)·피드백·판정 이유·회원 점수는 목이
+    // 흉내 낸 값이라 키와 타입만 맞춘다. user_cur_rank·user_prev_rank는 백엔드에 두지 않기로 해서(결정 3) 목에서 뺀다.
+    private static final Set<String> REPORT_EXACT_PATHS = Set.of(
+            "difficulty", "difficulty_comment",
+            "problem.title", "problem.description", "problem.file_name", "problem.language", "problem.code",
+            "review.comments[].comment_id", "review.comments[].start_line", "review.comments[].end_line",
+            "review.comments[].body", "review.summary", "review.answer_rank",
+            "core_points[].id", "core_points[].kind", "core_points[].line_range", "core_points[].description",
+            "core_points[].is_found", "core_points[].matched_comment_ids",
+            "comment_evaluations[].comment_id", "comment_evaluations[].verdict",
+            "comment_evaluations[].matched_point_ids",
+            "core_found_count", "core_total_count", "extra_valid_count",
+            "feedbacks[].question_id", "feedbacks[].question", "feedbacks[].answer", "feedbacks[].answer_rank");
 
     @Autowired
     private CodeReviewInterviewTestSupport interviewTestSupport;
@@ -172,6 +187,18 @@ class CodeReviewMockContractTest extends BaseControllerTest {
         Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
 
         assertStepResultMatches("answer-result-finished", ANSWER_RESULT_URL, interviewId, 3);
+    }
+
+    @Test
+    void 리포트가_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
+        JsonNode actual = readBody(mockMvc.perform(get(REPORT_URL, interviewId).session(session))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString());
+
+        assertThat(CodeReviewMockContract.differences(CodeReviewMockContract.without(
+                        CodeReviewMockContract.read("report"), "user_cur_rank", "user_prev_rank"), actual,
+                REPORT_EXACT_PATHS)).isEmpty();
     }
 
     private void assertStepResultMatches(String fixtureName, String url, Object... uriVariables) throws Exception {

@@ -32,6 +32,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 /**
@@ -92,6 +93,7 @@ public class CodeReviewInterviewTestSupport {
     private final CodeReviewCorePointResultRepository corePointResultRepository;
     private final CodeReviewQuestionRepository questionRepository;
     private final CodeReviewAnswerRepository answerRepository;
+    private final JdbcTemplate jdbcTemplate;
 
     public CodeReviewInterviewTestSupport(CodeReviewProblemTestSupport problemTestSupport,
                                           MemberRepository memberRepository,
@@ -101,7 +103,8 @@ public class CodeReviewInterviewTestSupport {
                                           CodeReviewCommentRepository commentRepository,
                                           CodeReviewCorePointResultRepository corePointResultRepository,
                                           CodeReviewQuestionRepository questionRepository,
-                                          CodeReviewAnswerRepository answerRepository) {
+                                          CodeReviewAnswerRepository answerRepository,
+                                          JdbcTemplate jdbcTemplate) {
         this.problemTestSupport = problemTestSupport;
         this.memberRepository = memberRepository;
         this.interviewRepository = interviewRepository;
@@ -111,6 +114,7 @@ public class CodeReviewInterviewTestSupport {
         this.corePointResultRepository = corePointResultRepository;
         this.questionRepository = questionRepository;
         this.answerRepository = answerRepository;
+        this.jdbcTemplate = jdbcTemplate;
     }
 
     /**
@@ -209,6 +213,26 @@ public class CodeReviewInterviewTestSupport {
         interviewee.addScore(FINISHED_TOTAL_SCORE);
         memberRepository.save(interviewee);
         return codeReviewInterviewRepository.save(codeReviewInterview);
+    }
+
+    /**
+     * 핵심 포인트 결과 한 줄을 둔다. 리포트 테스트가 총평에서만 찾은 포인트처럼 짚은 코멘트 없이 찾은 결과를 만들 때 쓴다.
+     */
+    public void saveCorePointResult(CodeReviewInterview codeReviewInterview, int pointNo, boolean found) {
+        CodeReviewCorePoint point = corePointRepository.findByProblemOrderByPointNoAsc(codeReviewInterview.getProblem())
+                .stream()
+                .filter(corePoint -> corePoint.getPointNo() == pointNo)
+                .findFirst()
+                .orElseThrow();
+        corePointResultRepository.save(new CodeReviewCorePointResult(codeReviewInterview, point, found));
+    }
+
+    /**
+     * 코멘트 하나의 판정을 평가 전 상태(NULL)로 되돌린다. 엔티티에는 판정을 지우는 메서드가 없어 SQL로 바꾼다.
+     */
+    public void clearCommentVerdict(CodeReviewInterview codeReviewInterview, int commentNo) {
+        jdbcTemplate.update("UPDATE code_review_comment SET verdict = NULL, reason = NULL, matched_point_nos = NULL "
+                + "WHERE code_review_interview_id = ? AND comment_no = ?", codeReviewInterview.getId(), commentNo);
     }
 
     private void saveSubmittedComments(CodeReviewInterview codeReviewInterview) {

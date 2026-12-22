@@ -8,6 +8,7 @@ import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.interview.service.CodeReviewInterviewFacadeService;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewStartResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewReportResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepResultResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -88,6 +89,15 @@ public class CodeReviewInterviewController {
     ) {
         return ResponseEntity.ok(codeReviewInterviewFacadeService.findAnswerResult(parseInterviewId(interviewId),
                 parseQuestionOrder(questionId), memberAuth));
+    }
+
+    // 면접이 끝나야 볼 수 있다(409). 리포트 점수·종합 피드백은 마지막 답변을 저장할 때 함께 저장했다.
+    @GetMapping("/{interviewId}/report")
+    public ResponseEntity<CodeReviewReportResponse> findReport(
+            @Authentication MemberAuth memberAuth,
+            @PathVariable String interviewId
+    ) {
+        return ResponseEntity.ok(codeReviewInterviewFacadeService.findReport(parseInterviewId(interviewId), memberAuth));
     }
 
     // 면접을 가리키지 못하는 경로 값(숫자가 아님, 빈 값, long 범위 밖)은 잘못된 입력(400)이 아니라 없는 면접(404)으로 답한다.

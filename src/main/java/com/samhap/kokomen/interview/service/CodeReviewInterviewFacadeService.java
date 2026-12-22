@@ -9,10 +9,12 @@ import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewEvaluationAsyncService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewInterviewService;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewReportService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.ReviewDraft;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewInterviewStartResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewReportResponse;
 import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepResultResponse;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedLock;
 import com.samhap.kokomen.token.service.TokenFacadeService;
@@ -31,6 +33,7 @@ public class CodeReviewInterviewFacadeService {
     private final CodeReviewInterviewService codeReviewInterviewService;
     private final CodeReviewReviewService codeReviewReviewService;
     private final CodeReviewAnswerService codeReviewAnswerService;
+    private final CodeReviewReportService codeReviewReportService;
     private final CodeReviewEvaluationAsyncService codeReviewEvaluationAsyncService;
     private final SystemDesignProceedLock proceedLock;
     private final TokenFacadeService tokenFacadeService;
@@ -101,5 +104,10 @@ public class CodeReviewInterviewFacadeService {
     public CodeReviewStepResultResponse findAnswerResult(Long interviewId, Integer questionOrder,
                                                          MemberAuth memberAuth) {
         return codeReviewAnswerService.findAnswerResult(interviewId, memberAuth.memberId(), questionOrder);
+    }
+
+    // 진행 락을 잡지 않는다. 끝난 면접의 저장된 값만 읽는다.
+    public CodeReviewReportResponse findReport(Long interviewId, MemberAuth memberAuth) {
+        return codeReviewReportService.findReport(interviewId, memberAuth.memberId());
     }
 }
