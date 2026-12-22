@@ -12,6 +12,8 @@ import java.time.LocalDateTime;
 
 public class InterviewFixtureBuilder {
 
+    private static final int CODE_REVIEW_MAX_QUESTION_COUNT = 4;
+
     private Long id;
     private boolean memberSet;
     private Member member;
@@ -40,6 +42,16 @@ public class InterviewFixtureBuilder {
                 .rootQuestion(null)
                 .interviewType(InterviewType.SYSTEM_DESIGN)
                 .maxQuestionCount(SystemDesignInterview.MAX_QUESTION_COUNT);
+    }
+
+    /**
+     * 루트 질문이 없는 코드 리뷰 면접(리뷰 1번 + 꼬리질문 3개). 회원·면접 상태·점수는 호출하는 쪽이 이어서 정한다.
+     */
+    public static InterviewFixtureBuilder codeReview() {
+        return builder()
+                .rootQuestion(null)
+                .interviewType(InterviewType.CODE_REVIEW)
+                .maxQuestionCount(CODE_REVIEW_MAX_QUESTION_COUNT);
     }
 
     public InterviewFixtureBuilder id(Long id) {

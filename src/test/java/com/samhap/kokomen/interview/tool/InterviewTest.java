@@ -95,4 +95,19 @@ class InterviewTest {
                 () -> assertThat(interview.getFinishedAt()).isNull()
         );
     }
+
+    @Test
+    void 코드_리뷰_면접은_루트_질문_없이도_표시_카테고리와_질문을_돌려준다() {
+        // given
+        Interview interview = InterviewFixtureBuilder.codeReview().build();
+
+        // when & then
+        assertAll(
+                () -> assertThat(interview.getRootQuestion()).isNull(),
+                () -> assertThat(interview.isCodeReview()).isTrue(),
+                () -> assertThat(interview.isSystemDesign()).isFalse(),
+                () -> assertThat(interview.getDisplayCategory()).isEqualTo("코드 리뷰"),
+                () -> assertThat(interview.getDisplayQuestion()).isEqualTo("코드 리뷰 면접")
+        );
+    }
 }
