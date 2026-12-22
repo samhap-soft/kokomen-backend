@@ -35,6 +35,52 @@ public final class CodeReviewSystemMessages {
                 CodeReviewPromptFragments.REVIEW_OUTPUT);
     }
 
+    /**
+     * 1·2번째 꼬리질문 답변 채점과 다음 꼬리질문. 채점 기준(rubric)과 등급표는 기존 면접·시스템 설계와 같은 6점·A~F이고, 다음 질문은
+     * 리뷰 평가와 같은 question_rules를 따른다.
+     */
+    public static String answer(CodeReviewProblemContext problem) {
+        return SystemDesignSystemMessages.joinBlocks(
+                SystemDesignSystemMessages.tagged("role", CodeReviewPromptFragments.PERSONA),
+                CodeReviewPromptFragments.ANSWER_TASK,
+                CodeReviewPromptFragments.SECURITY_RULES,
+                CodeReviewPromptFragments.ANSWER_SECURITY_RULES,
+                pullRequest(problem),
+                difficultyStandard(problem),
+                corePoints(problem),
+                CodeReviewPromptFragments.RUBRIC,
+                InterviewPromptFragments.CALIBRATION_NOTE,
+                CodeReviewPromptFragments.RUBRIC_EXAMPLES,
+                InterviewPromptFragments.RANK_MAPPING,
+                InterviewPromptFragments.INDEPENDENCE_PRINCIPLE,
+                CodeReviewPromptFragments.ANSWER_FEEDBACK_RULES,
+                CodeReviewPromptFragments.QUESTION_RULES,
+                CodeReviewPromptFragments.ANSWER_OUTPUT);
+    }
+
+    /**
+     * 3번째(마지막) 꼬리질문 답변 채점과 종합 평가. 답변 채점과 같은 조각에서 task·output이 바뀌고, 다음 질문 규칙 대신 종합 평가 규칙이
+     * 들어간다.
+     */
+    public static String end(CodeReviewProblemContext problem) {
+        return SystemDesignSystemMessages.joinBlocks(
+                SystemDesignSystemMessages.tagged("role", CodeReviewPromptFragments.PERSONA),
+                CodeReviewPromptFragments.END_TASK,
+                CodeReviewPromptFragments.SECURITY_RULES,
+                CodeReviewPromptFragments.ANSWER_SECURITY_RULES,
+                pullRequest(problem),
+                difficultyStandard(problem),
+                corePoints(problem),
+                CodeReviewPromptFragments.RUBRIC,
+                InterviewPromptFragments.CALIBRATION_NOTE,
+                CodeReviewPromptFragments.RUBRIC_EXAMPLES,
+                InterviewPromptFragments.RANK_MAPPING,
+                InterviewPromptFragments.INDEPENDENCE_PRINCIPLE,
+                CodeReviewPromptFragments.ANSWER_FEEDBACK_RULES,
+                CodeReviewPromptFragments.TOTAL_FEEDBACK_RULES,
+                CodeReviewPromptFragments.END_OUTPUT);
+    }
+
     static String pullRequest(CodeReviewProblemContext problem) {
         return SystemDesignSystemMessages.tagged("pull_request",
                 "제목: " + escape(problem.title()) + LINE_SEPARATOR

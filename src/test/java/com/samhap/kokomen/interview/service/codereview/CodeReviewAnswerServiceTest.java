@@ -1,0 +1,334 @@
+package com.samhap.kokomen.interview.service.codereview;
+
+import static com.samhap.kokomen.answer.domain.AnswerRank.A;
+import static com.samhap.kokomen.answer.domain.AnswerRank.B;
+import static com.samhap.kokomen.answer.domain.AnswerRank.D;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.BDDMockito.willThrow;
+
+import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.exception.BadRequestException;
+import com.samhap.kokomen.global.exception.ConflictException;
+import com.samhap.kokomen.global.exception.NotFoundException;
+import com.samhap.kokomen.global.exception.ServiceUnavailableException;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
+import com.samhap.kokomen.interview.domain.Interview;
+import com.samhap.kokomen.interview.domain.InterviewState;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewAnswer;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewCommentVerdict;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewQuestion;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewStage;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewAnswerEvaluation;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewEndEvaluation;
+import com.samhap.kokomen.interview.repository.InterviewRepository;
+import com.samhap.kokomen.interview.repository.codereview.CodeReviewAnswerRepository;
+import com.samhap.kokomen.interview.repository.codereview.CodeReviewInterviewRepository;
+import com.samhap.kokomen.interview.repository.codereview.CodeReviewQuestionRepository;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewStepCompletedResponse;
+import com.samhap.kokomen.interview.tool.CodeReviewAnswerCommand;
+import com.samhap.kokomen.interview.tool.CodeReviewReviewContext.EvaluatedComment;
+import com.samhap.kokomen.interview.tool.CodeReviewReviewContext.PointStatus;
+import com.samhap.kokomen.interview.tool.CodeReviewTurn;
+import com.samhap.kokomen.interview.tool.InterviewProceedState;
+import com.samhap.kokomen.member.domain.Member;
+import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.token.domain.TokenType;
+import com.samhap.kokomen.token.repository.TokenRepository;
+import java.util.List;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.redisson.client.codec.StringCodec;
+import org.springframework.beans.factory.annotation.Autowired;
+
+class CodeReviewAnswerServiceTest extends BaseTest {
+
+    private static final String ANSWER = "두 요청이 동시에 재고 검사를 통과하면 둘 다 재고를 줄여요.";
+    private static final String NEXT_QUESTION = "쿠폰을 적용하는 부분에서는 이 요청을 보낸 회원을 어떻게 확인하나요?";
+    private static final String TOTAL_FEEDBACK = "트랜잭션과 쿠폰 검증을 짚었고 꼬리질문에도 근거를 들어 답했어요.";
+
+    @Autowired
+    private CodeReviewAnswerService answerService;
+    @Autowired
+    private CodeReviewProceedStateStore stateStore;
+    @Autowired
+    private CodeReviewInterviewTestSupport interviewTestSupport;
+    @Autowired
+    private CodeReviewInterviewRepository codeReviewInterviewRepository;
+    @Autowired
+    private CodeReviewQuestionRepository questionRepository;
+    @Autowired
+    private CodeReviewAnswerRepository answerRepository;
+    @Autowired
+    private InterviewRepository interviewRepository;
+    @Autowired
+    private MemberRepository memberRepository;
+    @Autowired
+    private TokenRepository tokenRepository;
+
+    @BeforeEach
+    void setUp() {
+        interviewTestSupport.saveOtherMemberRecords();
+    }
+
+    @Test
+    void 지금_질문이면_그_순번을_준다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        stateStore.markFailed(interviewId, 2);
+
+        // when & then
+        assertThat(answerService.precheck(interviewId, member.getId(), 2)).isEqualTo(2);
+    }
+
+    // 목과 같은 순서: 끝난 면접 → 리뷰 평가 전 → 질문 순번 → 평가 중.
+    @Test
+    void 답변_가능_검사는_끝난_면접_리뷰_단계_질문_순번_평가_중_순서로_409를_낸다() {
+        // given
+        Member member = saveMember(1);
+        Long finishedId = interviewTestSupport.saveFinished(member).getInterview().getId();
+        Long reviewingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        Long followUpId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        stateStore.markPending(pendingId, 2);
+
+        // when & then
+        assertAll(
+                () -> assertConflict(finishedId, member, 3, "이미 끝난 면접이에요."),
+                () -> assertConflict(reviewingId, member, 1, "리뷰를 제출하고 평가가 끝난 뒤에 답할 수 있어요."),
+                () -> assertConflict(followUpId, member, 1, "지금 질문이 아니에요."),
+                () -> assertConflict(followUpId, member, 3, "지금 질문이 아니에요."),
+                () -> assertConflict(followUpId, member, null, "지금 질문이 아니에요."),
+                () -> assertConflict(pendingId, member, 2, "이미 답변을 제출했어요.")
+        );
+    }
+
+    @Test
+    void 지금_질문의_평가_상태를_읽지_못하면_503이다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        willThrow(new IllegalStateException("Redis 연결이 끊겼어요.")).given(redissonClient)
+                .getBucket(CodeReviewProceedStateStore.createKey(interviewId, 1), StringCodec.INSTANCE);
+
+        // when & then
+        assertThatThrownBy(() -> answerService.precheck(interviewId, member.getId(), 1))
+                .isInstanceOf(ServiceUnavailableException.class);
+    }
+
+    // 평가 입력은 값만 담아 트랜잭션 밖에서 LLM을 불러도 지연 로딩이 없다. 이전 답변의 등급은 넣지 않는다.
+    @Test
+    void 준비는_리뷰_결과와_지난_턴과_이번_답변을_값으로_만든다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+
+        // when
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, ANSWER);
+
+        // then
+        CodeReviewAnswerCommand command = draft.command();
+        assertAll(
+                () -> assertThat(draft.questionOrder()).isEqualTo(2),
+                () -> assertThat(draft.content()).isEqualTo(ANSWER),
+                () -> assertThat(draft.isLast()).isFalse(),
+                () -> assertThat(command.problem().corePointNos()).containsExactly(1, 2, 3),
+                () -> assertThat(command.review().points()).containsExactly(new PointStatus(1, true),
+                        new PointStatus(2, false), new PointStatus(3, true)),
+                () -> assertThat(command.review().comments())
+                        .extracting(EvaluatedComment::commentNo, EvaluatedComment::verdict,
+                                EvaluatedComment::matchedPointNos)
+                        .containsExactly(tuple(1, CodeReviewCommentVerdict.MATCHED, List.of(3)),
+                                tuple(2, CodeReviewCommentVerdict.MATCHED, List.of(1)),
+                                tuple(3, CodeReviewCommentVerdict.VALID_EXTRA, List.of()),
+                                tuple(4, CodeReviewCommentVerdict.INVALID, List.of()),
+                                tuple(5, CodeReviewCommentVerdict.MINOR, List.of())),
+                () -> assertThat(command.review().summary()).isEqualTo(CodeReviewInterviewTestSupport.REVIEW_SUMMARY),
+                () -> assertThat(command.previousTurns()).containsExactly(new CodeReviewTurn(1,
+                        CodeReviewInterviewTestSupport.QUESTIONS.get(0),
+                        CodeReviewInterviewTestSupport.ANSWERS.get(0))),
+                () -> assertThat(command.currentTurn()).isEqualTo(new CodeReviewTurn(2,
+                        CodeReviewInterviewTestSupport.QUESTIONS.get(1), ANSWER))
+        );
+    }
+
+    @Test
+    void 첫_두_답변은_답변과_다음_질문을_저장하고_토큰_1개를_차감한다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+
+        // when
+        answerService.saveAnswer(draft, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION));
+
+        // then
+        CodeReviewInterview reloaded = reload(interviewId);
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reloaded);
+        assertAll(
+                () -> assertThat(questions)
+                        .extracting(CodeReviewQuestion::getQuestionOrder, CodeReviewQuestion::getContent)
+                        .containsExactly(tuple(1, CodeReviewInterviewTestSupport.QUESTIONS.get(0)),
+                                tuple(2, NEXT_QUESTION)),
+                () -> assertThat(answerRepository.findByQuestion(questions.get(0))).get()
+                        .extracting(CodeReviewAnswer::getContent, CodeReviewAnswer::getAnswerRank)
+                        .containsExactly(ANSWER, B),
+                () -> assertThat(reloaded.getInterview().getInterviewState()).isEqualTo(InterviewState.IN_PROGRESS),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    // 리포트 점수 = round(100 × (0.5 × 2/3 + 0.5 × (B 0.75 + C 0.5 + C 0.5 + A 1.0) / 4)) = round(33.33 + 34.38) = 68
+    // 등급 점수 합 = B 10 + C 0 + C 0 + A 20 = 30
+    @Test
+    void 마지막_답변은_면접을_끝내고_리포트_점수와_종합_피드백과_등급_점수_합을_저장하고_회원_점수에_더한다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when
+        answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "마지막 피드백", TOTAL_FEEDBACK));
+
+        // then
+        CodeReviewInterview reloaded = reload(interviewId);
+        Interview interview = interviewRepository.findById(interviewId).orElseThrow();
+        assertAll(
+                () -> assertThat(draft.isLast()).isTrue(),
+                () -> assertThat(interview.getInterviewState()).isEqualTo(InterviewState.FINISHED),
+                () -> assertThat(interview.getFinishedAt()).isNotNull(),
+                () -> assertThat(interview.getTotalFeedback()).isEqualTo(TOTAL_FEEDBACK),
+                () -> assertThat(interview.getTotalScore()).isEqualTo(30),
+                () -> assertThat(reloaded.getReportScore()).isEqualTo(68),
+                () -> assertThat(reloaded.getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reloaded))
+                        .hasSize(3),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30),
+                () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    @Test
+    void 토큰이_없으면_답변을_저장하지_않는다() {
+        // given
+        Member member = saveMember(0);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(D, "피드백",
+                TOTAL_FEEDBACK))).isInstanceOf(BadRequestException.class);
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isTrue(),
+                () -> assertThat(reload(interviewId).getReportScore()).isNull(),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isZero()
+        );
+    }
+
+    // 준비한 뒤 저장하기 전에 다른 요청이 같은 질문에 답을 저장했으면(락이 TTL로 풀린 경우) 두 번째 답은 지금 질문이 아니다.
+    @Test
+    void 저장할_때_지금_질문이_아니면_저장하지_않는다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        AnswerDraft first = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+        AnswerDraft second = answerService.prepare(interviewId, member.getId(), 1, "다른 탭의 답변");
+        answerService.saveAnswer(first, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION));
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveAnswer(second, new CodeReviewAnswerEvaluation(A, "피드백", "질문")))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage("지금 질문이 아니에요.");
+        assertThat(readTokenCount(member)).isEqualTo(1);
+    }
+
+    @Test
+    void 답이_저장된_질문의_결과는_그_답을_처리한_결과다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
+
+        // when & then
+        assertAll(
+                () -> assertThat(answerService.findAnswerResult(interviewId, member.getId(), 1)).isEqualTo(
+                        new CodeReviewStepCompletedResponse(InterviewProceedState.COMPLETED, InterviewState.IN_PROGRESS,
+                                CodeReviewStage.FOLLOW_UP, CodeReviewInterviewTestSupport.ANSWER_RANKS.get(0), 2,
+                                CodeReviewInterviewTestSupport.QUESTIONS.get(1))),
+                () -> assertThat(answerService.findAnswerResult(interviewId, member.getId(), 3)).isEqualTo(
+                        new CodeReviewStepCompletedResponse(InterviewProceedState.COMPLETED, InterviewState.FINISHED,
+                                CodeReviewStage.FOLLOW_UP, CodeReviewInterviewTestSupport.ANSWER_RANKS.get(2), null,
+                                null))
+        );
+    }
+
+    // 현재 질문인데 제출 기록이 없으면 LLM_FAILED다(목과 시스템 설계가 같다). 다시 낼 수 있다는 뜻이다.
+    @Test
+    void 답이_없는_지금_질문은_평가_중이면_LLM_PENDING이고_실패했거나_기록이_없으면_LLM_FAILED다() {
+        // given
+        Member member = saveMember(1);
+        Long pendingId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        stateStore.markPending(pendingId, 1);
+        Long failedId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        stateStore.markFailed(failedId, 1);
+        Long noneId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+
+        // when & then
+        assertAll(
+                () -> assertThat(answerService.findAnswerResult(pendingId, member.getId(), 1).proceedState())
+                        .isEqualTo(InterviewProceedState.LLM_PENDING),
+                () -> assertThat(answerService.findAnswerResult(failedId, member.getId(), 1).proceedState())
+                        .isEqualTo(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(answerService.findAnswerResult(noneId, member.getId(), 1).proceedState())
+                        .isEqualTo(InterviewProceedState.LLM_FAILED)
+        );
+    }
+
+    @Test
+    void 아직_없는_질문이나_숫자가_아닌_순번은_404다() {
+        // given
+        Member member = saveMember(1);
+        Long reviewingId = interviewTestSupport.saveSubmittedReview(member).getInterview().getId();
+        Long followUpId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+
+        // when & then
+        for (Object[] request : List.of(new Object[]{reviewingId, 1}, new Object[]{followUpId, 2},
+                new Object[]{followUpId, 4}, new Object[]{followUpId, null})) {
+            assertThatThrownBy(() -> answerService.findAnswerResult((Long) request[0], member.getId(),
+                    (Integer) request[1]))
+                    .isInstanceOf(NotFoundException.class)
+                    .hasMessage("질문을 찾을 수 없어요.");
+        }
+    }
+
+    private void assertConflict(Long interviewId, Member member, Integer questionOrder, String message) {
+        assertThatThrownBy(() -> answerService.precheck(interviewId, member.getId(), questionOrder))
+                .isInstanceOf(ConflictException.class)
+                .hasMessage(message);
+    }
+
+    private CodeReviewInterview reload(Long interviewId) {
+        return codeReviewInterviewRepository.findByInterviewId(interviewId).orElseThrow();
+    }
+
+    private Member saveMember(int freeTokenCount) {
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(freeTokenCount).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(0).build());
+        return member;
+    }
+
+    private int readTokenCount(Member member) {
+        return tokenRepository.findByMemberIdAndType(member.getId(), TokenType.FREE).orElseThrow().getTokenCount()
+                + tokenRepository.findByMemberIdAndType(member.getId(), TokenType.PAID).orElseThrow().getTokenCount();
+    }
+}

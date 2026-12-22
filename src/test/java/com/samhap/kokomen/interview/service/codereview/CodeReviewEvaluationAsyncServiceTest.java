@@ -7,6 +7,7 @@ import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
@@ -15,13 +16,19 @@ import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSuppo
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
+import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewComment;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewStage;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewSubmission;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewAnswerEvaluation;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewEndEvaluation;
+import com.samhap.kokomen.interview.repository.InterviewRepository;
 import com.samhap.kokomen.interview.repository.codereview.CodeReviewCommentRepository;
 import com.samhap.kokomen.interview.repository.codereview.CodeReviewInterviewRepository;
+import com.samhap.kokomen.interview.repository.codereview.CodeReviewQuestionRepository;
 import com.samhap.kokomen.interview.service.InterviewProceedFacadeService;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.ReviewDraft;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedLock;
 import com.samhap.kokomen.member.domain.Member;
@@ -50,6 +57,12 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
 
     @Autowired
     private CodeReviewReviewService reviewService;
+    @Autowired
+    private CodeReviewAnswerService answerService;
+    @Autowired
+    private CodeReviewQuestionRepository questionRepository;
+    @Autowired
+    private InterviewRepository interviewRepository;
     @Autowired
     private CodeReviewProceedStateStore stateStore;
     @Autowired
@@ -208,8 +221,113 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         );
     }
 
+    @Test
+    void 첫_두_답변은_답변_채점으로_다음_질문을_저장하고_그_질문_순번에_COMPLETED를_쓴다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 1, "재고가 음수가 돼요.");
+        given(codeReviewBedrockClient.evaluateAnswer(any())).willReturn(
+                new CodeReviewAnswerEvaluation(AnswerRank.B, "피드백", "쿠폰은 어떻게 확인하나요?"));
+
+        // when
+        asyncService.submitAnswer(draft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(
+                        reloadInterview(interviewId))).hasSize(2),
+                () -> assertThat(readStateValue(interviewId, 1)).isEqualTo("COMPLETED"),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> verify(codeReviewBedrockClient, never()).evaluateEnd(any())
+        );
+    }
+
+    @Test
+    void 마지막_답변은_마지막_답변_채점으로_면접을_끝낸다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, "예외를 그대로 던지겠어요.");
+        given(codeReviewBedrockClient.evaluateEnd(any())).willReturn(
+                new CodeReviewEndEvaluation(AnswerRank.A, "피드백", "종합 피드백이에요."));
+
+        // when
+        asyncService.submitAnswer(draft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isFalse(),
+                () -> assertThat(readStateValue(interviewId, 3)).isEqualTo("COMPLETED"),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> verify(codeReviewBedrockClient, never()).evaluateAnswer(any())
+        );
+    }
+
+    @Test
+    void 답변_채점이_실패하면_답변을_저장하지_않고_그_질문_순번에_LLM_FAILED와_실패_횟수를_남긴다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 2, "회원 id를 비교해요.");
+        given(codeReviewBedrockClient.evaluateAnswer(any()))
+                .willThrow(new ExternalApiException("코드 리뷰 답변 채점 호출에 실패했습니다."));
+
+        // when
+        asyncService.submitAnswer(draft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(
+                        reloadInterview(interviewId))).hasSize(2),
+                () -> assertThat(readStateValue(interviewId, 2)).isEqualTo("LLM_FAILED"),
+                () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(1)
+        );
+    }
+
+    // 리뷰 평가와 꼬리질문 답변 세 개가 저장될 때마다 1개씩, 면접 전체에 토큰 4개를 쓴다(시작할 때 확인하는 4개와 같다).
+    // 리포트 점수 = round(100 × (0.5 × 2/3 + 0.5 × (B 0.75 × 3 + A 1.0) / 4)) = round(33.33 + 40.63) = 74
+    // 등급 점수 합 = B 10 × 3 + A 20 = 50
+    @Test
+    void 리뷰부터_마지막_답변까지_저장마다_토큰을_1개씩_모두_4개_쓰고_면접이_끝난다() {
+        // given
+        Member member = saveMember(4);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        given(codeReviewBedrockClient.evaluateReview(any())).willReturn(CodeReviewEvaluationFixture.review());
+        given(codeReviewBedrockClient.evaluateAnswer(any())).willReturn(
+                new CodeReviewAnswerEvaluation(AnswerRank.B, "피드백", "다음 꼬리질문이에요."));
+        given(codeReviewBedrockClient.evaluateEnd(any())).willReturn(
+                new CodeReviewEndEvaluation(AnswerRank.A, "피드백", "종합 피드백이에요."));
+
+        // when
+        asyncService.submitReview(reviewService.prepare(interviewId, member.getId(), SUBMISSION),
+                proceedLock.acquire(member.getId()));
+        for (int questionOrder = 1; questionOrder <= CodeReviewInterview.FOLLOW_UP_QUESTION_COUNT; questionOrder++) {
+            asyncService.submitAnswer(answerService.prepare(interviewId, member.getId(), questionOrder,
+                    "답변 " + questionOrder), proceedLock.acquire(member.getId()));
+        }
+
+        // then
+        Interview interview = interviewRepository.findById(interviewId).orElseThrow();
+        assertAll(
+                () -> assertThat(interview.isInProgress()).isFalse(),
+                () -> assertThat(interview.getTotalFeedback()).isEqualTo("종합 피드백이에요."),
+                () -> assertThat(interview.getTotalScore()).isEqualTo(50),
+                () -> assertThat(reloadInterview(interviewId).getReportScore()).isEqualTo(74),
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(
+                        reloadInterview(interviewId))).hasSize(CodeReviewInterview.FOLLOW_UP_QUESTION_COUNT),
+                () -> assertThat(readTokenCount(member)).isZero(),
+                () -> assertThat(lockHeld(member)).isFalse()
+        );
+    }
+
     private CodeReviewEvaluationAsyncService assemble(ThreadPoolTaskExecutor executor) {
-        return new CodeReviewEvaluationAsyncService(reviewService, codeReviewBedrockClient, stateStore,
+        return new CodeReviewEvaluationAsyncService(reviewService, answerService, codeReviewBedrockClient, stateStore,
                 failureCounter, proceedLock, executor);
     }
 
@@ -218,13 +336,21 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     }
 
     private String readStateValue(Long interviewId) {
-        return (String) redissonClient.getBucket(CodeReviewProceedStateStore.createKey(interviewId,
-                CodeReviewProceedStateStore.REVIEW_STEP), StringCodec.INSTANCE).get();
+        return readStateValue(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+    }
+
+    private String readStateValue(Long interviewId, int step) {
+        return (String) redissonClient.getBucket(CodeReviewProceedStateStore.createKey(interviewId, step),
+                StringCodec.INSTANCE).get();
     }
 
     private String readFailCount(Long interviewId) {
-        return (String) redissonClient.getBucket(CodeReviewProceedFailureCounter.createKey(interviewId,
-                CodeReviewProceedStateStore.REVIEW_STEP), StringCodec.INSTANCE).get();
+        return readFailCount(interviewId, CodeReviewProceedStateStore.REVIEW_STEP);
+    }
+
+    private String readFailCount(Long interviewId, int step) {
+        return (String) redissonClient.getBucket(CodeReviewProceedFailureCounter.createKey(interviewId, step),
+                StringCodec.INSTANCE).get();
     }
 
     private boolean failCountExists(Long interviewId) {

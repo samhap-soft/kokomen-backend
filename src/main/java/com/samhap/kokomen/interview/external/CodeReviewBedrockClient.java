@@ -5,7 +5,11 @@ import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseClient;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseProperties;
 import com.samhap.kokomen.interview.external.dto.request.CodeReviewBedrockRequestFactory;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewAnswerEvaluation;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewEndEvaluation;
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewReviewEvaluation;
+import com.samhap.kokomen.interview.tool.CodeReviewAnswerCommand;
+import com.samhap.kokomen.interview.tool.CodeReviewAnswerOutputReader;
 import com.samhap.kokomen.interview.tool.CodeReviewReviewCommand;
 import com.samhap.kokomen.interview.tool.CodeReviewReviewOutputReader;
 import com.samhap.kokomen.interview.tool.CodeReviewToolSchemas;
@@ -30,6 +34,8 @@ import tools.jackson.databind.JsonNode;
 public class CodeReviewBedrockClient {
 
     private static final String REVIEW_CALL_FAILED_MESSAGE = "코드 리뷰 평가 호출에 실패했습니다.";
+    private static final String ANSWER_CALL_FAILED_MESSAGE = "코드 리뷰 답변 채점 호출에 실패했습니다.";
+    private static final String END_CALL_FAILED_MESSAGE = "코드 리뷰 마지막 답변 채점 호출에 실패했습니다.";
 
     private final BedrockConverseClient converseClient;
     private final BedrockConverseProperties properties;
@@ -68,6 +74,53 @@ public class CodeReviewBedrockClient {
         JsonNode toolInput = readToolInput(CodeReviewCallType.REVIEW, command.interviewId(), maxTokens, response,
                 CodeReviewToolSchemas.REVIEW_TOOL_NAME);
         return CodeReviewReviewOutputReader.read(command, toolInput);
+    }
+
+    /**
+     * 1·2번째 꼬리질문 답변 채점과 다음 꼬리질문.
+     *
+     * @throws ExternalApiException 전송 실패, stopReason이 tool_use가 아님(maxTokens 잘림 포함), 응답 검증 실패
+     *                              ({@link CodeReviewAnswerOutputReader})
+     */
+    public CodeReviewAnswerEvaluation evaluateAnswer(CodeReviewAnswerCommand command) {
+        return call(CodeReviewCallType.ANSWER, command.interviewId(), ANSWER_CALL_FAILED_MESSAGE,
+                () -> requestAnswer(command));
+    }
+
+    private CodeReviewAnswerEvaluation requestAnswer(CodeReviewAnswerCommand command) {
+        int maxTokens = properties.codeReviewAnswerMaxTokens();
+        ConverseResponse response = converseClient.converse(
+                CodeReviewBedrockRequestFactory.createAnswerSystem(command.problem()),
+                CodeReviewBedrockRequestFactory.createAnswerMessages(command),
+                CodeReviewBedrockRequestFactory.createAnswerToolConfig(),
+                maxTokens,
+                properties.evaluationTemperature());
+        JsonNode toolInput = readToolInput(CodeReviewCallType.ANSWER, command.interviewId(), maxTokens, response,
+                CodeReviewToolSchemas.ANSWER_TOOL_NAME);
+        return CodeReviewAnswerOutputReader.readAnswer(toolInput);
+    }
+
+    /**
+     * 3번째(마지막) 꼬리질문 답변 채점과 종합 피드백.
+     *
+     * @throws ExternalApiException 전송 실패, stopReason이 tool_use가 아님(maxTokens 잘림 포함), 응답 검증 실패
+     *                              ({@link CodeReviewAnswerOutputReader})
+     */
+    public CodeReviewEndEvaluation evaluateEnd(CodeReviewAnswerCommand command) {
+        return call(CodeReviewCallType.END, command.interviewId(), END_CALL_FAILED_MESSAGE, () -> requestEnd(command));
+    }
+
+    private CodeReviewEndEvaluation requestEnd(CodeReviewAnswerCommand command) {
+        int maxTokens = properties.codeReviewEndMaxTokens();
+        ConverseResponse response = converseClient.converse(
+                CodeReviewBedrockRequestFactory.createEndSystem(command.problem()),
+                CodeReviewBedrockRequestFactory.createAnswerMessages(command),
+                CodeReviewBedrockRequestFactory.createEndToolConfig(),
+                maxTokens,
+                properties.evaluationTemperature());
+        JsonNode toolInput = readToolInput(CodeReviewCallType.END, command.interviewId(), maxTokens, response,
+                CodeReviewToolSchemas.END_TOOL_NAME);
+        return CodeReviewAnswerOutputReader.readEnd(toolInput);
     }
 
     private <T> T call(CodeReviewCallType callType, Long interviewId, String failureMessage, Supplier<T> request) {

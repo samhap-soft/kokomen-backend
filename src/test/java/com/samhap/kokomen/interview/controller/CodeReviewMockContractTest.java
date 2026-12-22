@@ -28,6 +28,8 @@ class CodeReviewMockContractTest extends BaseControllerTest {
 
     private static final String INTERVIEW_URL = "/api/v1/interviews/code-review/{interviewId}";
     private static final String REVIEW_URL = "/api/v1/interviews/code-review/{interviewId}/review";
+    private static final String ANSWER_RESULT_URL =
+            "/api/v1/interviews/code-review/{interviewId}/questions/{questionId}";
     private static final String FAILED_REVIEW_SUMMARY = "[평가 실패 시연]";
     // 면접 조회에서 목과 값까지 같아야 하는 자리. interview_id만 뺀다.
     private static final Set<String> INTERVIEW_EXACT_PATHS = Set.of(
@@ -139,6 +141,37 @@ class CodeReviewMockContractTest extends BaseControllerTest {
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
 
         assertStepResultMatches("review-result-completed", REVIEW_URL, interviewId);
+    }
+
+    @Test
+    void 꼬리질문_답변_평가_중_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        stateStore.markPending(interviewId, 1);
+
+        assertStepResultMatches("answer-result-pending", ANSWER_RESULT_URL, interviewId, 1);
+    }
+
+    @Test
+    void 꼬리질문_답변_평가_실패_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+        stateStore.markFailed(interviewId, 2);
+
+        assertStepResultMatches("answer-result-failed", ANSWER_RESULT_URL, interviewId, 2);
+    }
+
+    @Test
+    void 꼬리질문_답변_완료_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 1).getInterview().getId();
+
+        assertStepResultMatches("answer-result-completed", ANSWER_RESULT_URL, interviewId, 1);
+    }
+
+    // 마지막 답변의 결과는 면접 종료(FINISHED)이고 다음 질문 자리는 키를 남긴 null이다.
+    @Test
+    void 마지막_꼬리질문_답변_완료_폴링이_목과_같다() throws Exception {
+        Long interviewId = interviewTestSupport.saveFinished(member).getInterview().getId();
+
+        assertStepResultMatches("answer-result-finished", ANSWER_RESULT_URL, interviewId, 3);
     }
 
     private void assertStepResultMatches(String fixtureName, String url, Object... uriVariables) throws Exception {

@@ -1,6 +1,7 @@
 package com.samhap.kokomen.interview.service.codereview;
 
 import com.samhap.kokomen.interview.external.CodeReviewBedrockClient;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.ReviewDraft;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedLock;
 import java.util.Map;
@@ -25,6 +26,7 @@ import org.springframework.stereotype.Service;
 public class CodeReviewEvaluationAsyncService {
 
     private final CodeReviewReviewService reviewService;
+    private final CodeReviewAnswerService answerService;
     private final CodeReviewBedrockClient bedrockClient;
     private final CodeReviewProceedStateStore stateStore;
     private final CodeReviewProceedFailureCounter failureCounter;
@@ -32,6 +34,7 @@ public class CodeReviewEvaluationAsyncService {
     private final ThreadPoolTaskExecutor executor;
 
     public CodeReviewEvaluationAsyncService(CodeReviewReviewService reviewService,
+                                            CodeReviewAnswerService answerService,
                                             CodeReviewBedrockClient bedrockClient,
                                             CodeReviewProceedStateStore stateStore,
                                             CodeReviewProceedFailureCounter failureCounter,
@@ -39,6 +42,7 @@ public class CodeReviewEvaluationAsyncService {
                                             @Qualifier("bedrockFlowCallbackExecutor")
                                             ThreadPoolTaskExecutor bedrockFlowCallbackExecutor) {
         this.reviewService = reviewService;
+        this.answerService = answerService;
         this.bedrockClient = bedrockClient;
         this.stateStore = stateStore;
         this.failureCounter = failureCounter;
@@ -55,6 +59,24 @@ public class CodeReviewEvaluationAsyncService {
     public void submitReview(ReviewDraft draft, String lockValue) {
         submit(draft.interviewId(), CodeReviewProceedStateStore.REVIEW_STEP, draft.memberId(), lockValue,
                 () -> reviewService.saveEvaluation(draft, bedrockClient.evaluateReview(draft.command())));
+    }
+
+    /**
+     * 꼬리질문 답변 채점 상태(그 질문 순번)를 LLM_PENDING으로 두고 워커에 맡긴다. 1·2번째 답변은 답변 채점과 다음 꼬리질문, 3번째 답변은
+     * 마지막 답변 채점과 종합 피드백이다. 실패 처리는 {@link #submitReview}와 같다.
+     *
+     * @param lockValue 요청 스레드가 잡은 진행 락의 값. 넘긴 뒤에는 이 서비스가 푼다
+     */
+    public void submitAnswer(AnswerDraft draft, String lockValue) {
+        submit(draft.interviewId(), draft.questionOrder(), draft.memberId(), lockValue, () -> evaluateAnswer(draft));
+    }
+
+    private void evaluateAnswer(AnswerDraft draft) {
+        if (draft.isLast()) {
+            answerService.saveLastAnswer(draft, bedrockClient.evaluateEnd(draft.command()));
+            return;
+        }
+        answerService.saveAnswer(draft, bedrockClient.evaluateAnswer(draft.command()));
     }
 
     private void submit(Long interviewId, int step, Long memberId, String lockValue, Runnable evaluation) {

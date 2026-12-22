@@ -2,7 +2,11 @@ package com.samhap.kokomen.interview.service;
 
 import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.interview.domain.InterviewMode;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewAnswer;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewSubmission;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService;
+import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewEvaluationAsyncService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewInterviewService;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService;
@@ -26,6 +30,7 @@ public class CodeReviewInterviewFacadeService {
 
     private final CodeReviewInterviewService codeReviewInterviewService;
     private final CodeReviewReviewService codeReviewReviewService;
+    private final CodeReviewAnswerService codeReviewAnswerService;
     private final CodeReviewEvaluationAsyncService codeReviewEvaluationAsyncService;
     private final SystemDesignProceedLock proceedLock;
     private final TokenFacadeService tokenFacadeService;
@@ -66,5 +71,35 @@ public class CodeReviewInterviewFacadeService {
     // 진행 락을 잡지 않는다. 평가 중에도 결과를 물을 수 있어야 한다.
     public CodeReviewStepResultResponse findReviewResult(Long interviewId, MemberAuth memberAuth) {
         return codeReviewReviewService.findReviewResult(interviewId, memberAuth.memberId());
+    }
+
+    /**
+     * 사전 검사(소유자 → 끝난 면접 → 리뷰 단계 → 질문 순번 → 채점 중) → 답변 검증 → 토큰 1개 보유 → 진행 락 → 락 안에서 준비 → 워커 제출
+     * 순서다. 목과 같이 상태를 입력보다 먼저 본다. 답변은 채점에 성공한 뒤에 저장하고, 토큰도 그때 차감한다.
+     *
+     * @param questionOrder 경로의 질문 순번. 숫자로 바꾸지 못했으면 null이고 지금 질문이 아니다(409)
+     * @param body          요청 본문(JSON 그대로). 목처럼 값의 타입까지 보고 문구를 정한다. 본문이 없으면 null이다
+     */
+    public void submitAnswer(Long interviewId, Integer questionOrder, JsonNode body, MemberAuth memberAuth) {
+        Long memberId = memberAuth.memberId();
+        int currentOrder = codeReviewAnswerService.precheck(interviewId, memberId, questionOrder);
+        String content = CodeReviewAnswer.readContent(body);
+        tokenFacadeService.validateEnoughTokens(memberId, InterviewMode.TEXT.calculateRequiredTokenCountToAnswer(
+                currentOrder < CodeReviewInterview.FOLLOW_UP_QUESTION_COUNT));
+        String lockValue = proceedLock.acquire(memberId);
+        AnswerDraft draft;
+        try {
+            draft = codeReviewAnswerService.prepare(interviewId, memberId, questionOrder, content);
+        } catch (RuntimeException e) {
+            proceedLock.release(memberId, lockValue);
+            throw e;
+        }
+        codeReviewEvaluationAsyncService.submitAnswer(draft, lockValue);
+    }
+
+    // 진행 락을 잡지 않는다. 채점 중에도 결과를 물을 수 있어야 한다.
+    public CodeReviewStepResultResponse findAnswerResult(Long interviewId, Integer questionOrder,
+                                                         MemberAuth memberAuth) {
+        return codeReviewAnswerService.findAnswerResult(interviewId, memberAuth.memberId(), questionOrder);
     }
 }

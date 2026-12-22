@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.service.dto.codereview;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.interview.domain.InterviewState;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewAnswer;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewQuestion;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewStage;
@@ -32,5 +33,18 @@ public record CodeReviewStepCompletedResponse(
         return new CodeReviewStepCompletedResponse(InterviewProceedState.COMPLETED, InterviewState.IN_PROGRESS,
                 CodeReviewStage.FOLLOW_UP, codeReviewInterview.getReviewAnswerRank(), firstQuestion.getQuestionOrder(),
                 firstQuestion.getContent());
+    }
+
+    // 1·2번째 꼬리질문 답변의 결과는 그 답의 등급과 다음 꼬리질문이다. 그때 면접은 진행 중이었다.
+    public static CodeReviewStepCompletedResponse answered(CodeReviewAnswer answer, CodeReviewQuestion nextQuestion) {
+        return new CodeReviewStepCompletedResponse(InterviewProceedState.COMPLETED, InterviewState.IN_PROGRESS,
+                CodeReviewStage.FOLLOW_UP, answer.getAnswerRank(), nextQuestion.getQuestionOrder(),
+                nextQuestion.getContent());
+    }
+
+    // 마지막 답변의 결과는 그 답의 등급이고, 면접이 끝나 다음 질문이 없다.
+    public static CodeReviewStepCompletedResponse finished(CodeReviewAnswer lastAnswer) {
+        return new CodeReviewStepCompletedResponse(InterviewProceedState.COMPLETED, InterviewState.FINISHED,
+                CodeReviewStage.FOLLOW_UP, lastAnswer.getAnswerRank(), null, null);
     }
 }

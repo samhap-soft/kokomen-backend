@@ -41,4 +41,31 @@ class CodeReviewToolSchemasTest {
                                 tuple("reason", ToolFieldType.STRING, null, true))
         );
     }
+
+    // rank를 먼저 확정한 뒤 다음 질문을 설계하게 reasoning → rank → feedback → next_question 순서로 둔다.
+    @Test
+    void 답변_채점_도구는_reasoning_rank_feedback_next_question_순서다() {
+        ToolSchema schema = CodeReviewToolSchemas.answer();
+
+        assertAll(
+                () -> assertThat(schema.name()).isEqualTo("submit_code_review_answer"),
+                () -> assertThat(schema.fields()).extracting(ToolField::name)
+                        .containsExactly("reasoning", "rank", "feedback", "next_question"),
+                () -> assertThat(schema.fields().get(1).enumValues()).containsExactly("A", "B", "C", "D", "F"),
+                () -> assertThat(schema.requiredFields()).hasSize(4)
+        );
+    }
+
+    // 마지막 답변은 다음 질문 대신 종합 피드백 세 필드를 쓴다. 서버가 한 단락으로 잇는다.
+    @Test
+    void 마지막_답변_채점_도구는_다음_질문_없이_종합_피드백_세_필드를_쓴다() {
+        ToolSchema schema = CodeReviewToolSchemas.end();
+
+        assertAll(
+                () -> assertThat(schema.name()).isEqualTo("submit_code_review_end"),
+                () -> assertThat(schema.fields()).extracting(ToolField::name).containsExactly("reasoning", "rank",
+                        "feedback", "strengths", "improvements", "learning_direction"),
+                () -> assertThat(schema.requiredFields()).hasSize(6)
+        );
+    }
 }

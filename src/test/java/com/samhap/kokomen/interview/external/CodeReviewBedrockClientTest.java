@@ -19,10 +19,15 @@ import com.samhap.kokomen.global.external.bedrock.BedrockConverseClient;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseProperties;
 import com.samhap.kokomen.global.external.bedrock.DocumentJsonConverter;
 import com.samhap.kokomen.global.fixture.bedrock.BedrockConversePropertiesFixture;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewAnswerCommandFixture;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProblemContextFixture;
 import com.samhap.kokomen.global.infrastructure.Jackson2CompatibleJsonMapper;
+import com.samhap.kokomen.interview.domain.Interview;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewAnswerEvaluation;
+import com.samhap.kokomen.interview.external.dto.response.CodeReviewEndEvaluation;
 import com.samhap.kokomen.interview.external.dto.response.CodeReviewReviewEvaluation;
+import com.samhap.kokomen.interview.tool.CodeReviewAnswerCommand;
 import com.samhap.kokomen.interview.tool.CodeReviewReviewCommand;
 import com.samhap.kokomen.interview.tool.CodeReviewSystemMessages;
 import com.samhap.kokomen.interview.tool.CodeReviewUserMessages;
@@ -56,6 +61,8 @@ import tools.jackson.databind.PropertyNamingStrategies;
 class CodeReviewBedrockClientTest {
 
     private static final String REVIEW_TOOL_NAME = "submit_code_review_evaluation";
+    private static final String ANSWER_TOOL_NAME = "submit_code_review_answer";
+    private static final String END_TOOL_NAME = "submit_code_review_end";
     private static final long INTERVIEW_ID = 41L;
 
     private BedrockRuntimeClient bedrockRuntimeClient;
@@ -156,7 +163,7 @@ class CodeReviewBedrockClientTest {
         // given
         given(bedrockRuntimeClient.converse(any(ConverseRequest.class))).willReturn(ConverseResponse.builder()
                 .stopReason(StopReason.MAX_TOKENS)
-                .usage(TokenUsage.builder().inputTokens(5_000).outputTokens(3_200).totalTokens(8_200).build())
+                .usage(TokenUsage.builder().inputTokens(5_000).outputTokens(4_096).totalTokens(9_096).build())
                 .output(ConverseOutput.builder()
                         .message(Message.builder().role(ConversationRole.ASSISTANT)
                                 .content(ContentBlock.fromText("잘린 응답")).build())
@@ -170,7 +177,7 @@ class CodeReviewBedrockClientTest {
         assertThat(clientLogs.list).anySatisfy(event -> {
             assertThat(event.getLevel()).isEqualTo(Level.ERROR);
             assertThat(event.getFormattedMessage()).contains("maxTokens에서 잘렸습니다", "callType: REVIEW",
-                    "interviewId: 41", "outputTokens: 3200");
+                    "interviewId: 41", "outputTokens: 4096");
         });
     }
 
@@ -202,6 +209,90 @@ class CodeReviewBedrockClientTest {
                 .hasMessageContaining("빠진 코멘트");
     }
 
+    @Test
+    void 답변_채점_요청은_답변_전용_maxTokens와_도구를_쓰고_등급_피드백_다음_질문을_돌려준다() {
+        // given
+        CodeReviewBedrockClient distinctClient = clientWith(BedrockConversePropertiesFixture.builder()
+                .codeReviewAnswerMaxTokens(1111)
+                .build());
+        given(bedrockRuntimeClient.converse(any(ConverseRequest.class))).willReturn(toolUseResponse(ANSWER_TOOL_NAME,
+                answerInput("B", "  두 요청이 같은 재고를 읽는 경로를 짚었어요.  ", "쿠폰을 적용하는 부분에서는 어떤가요?")));
+        CodeReviewAnswerCommand command = CodeReviewAnswerCommandFixture.answerOf(1, "재고가 음수가 돼요.");
+
+        // when
+        CodeReviewAnswerEvaluation evaluation = distinctClient.evaluateAnswer(command);
+
+        // then
+        ConverseRequest request = captureRequest();
+        assertAll(
+                () -> assertThat(request.inferenceConfig().maxTokens()).isEqualTo(1111),
+                () -> assertThat(request.toolConfig().toolChoice().tool().name()).isEqualTo(ANSWER_TOOL_NAME),
+                () -> assertThat(request.system().get(0).text())
+                        .isEqualTo(CodeReviewSystemMessages.answer(command.problem())),
+                () -> assertThat(request.messages().get(0).content().get(0).text())
+                        .isEqualTo(CodeReviewUserMessages.answer(command)),
+                () -> assertThat(evaluation).isEqualTo(new CodeReviewAnswerEvaluation(AnswerRank.B,
+                        "두 요청이 같은 재고를 읽는 경로를 짚었어요.", "쿠폰을 적용하는 부분에서는 어떤가요?"))
+        );
+    }
+
+    @Test
+    void 답변_채점의_등급이_A에서_F가_아니거나_피드백이나_다음_질문이_비면_실패한다() {
+        CodeReviewAnswerCommand command = CodeReviewAnswerCommandFixture.answerOf(1, "답변");
+        for (Map<String, Document> input : List.of(answerInput("a", "피드백", "질문"), answerInput("S", "피드백", "질문"),
+                answerInput("B", " ", "질문"), answerInput("B", "피드백", ""),
+                answerInput("B", "피드백", "가".repeat(501)))) {
+            given(bedrockRuntimeClient.converse(any(ConverseRequest.class)))
+                    .willReturn(toolUseResponse(ANSWER_TOOL_NAME, input));
+
+            assertThatThrownBy(() -> client.evaluateAnswer(command)).isInstanceOf(ExternalApiException.class);
+        }
+    }
+
+    // 종합 피드백은 세 필드를 한 단락으로 잇고 interview.total_feedback 한도로 자른다. 세 필드가 모두 비면 실패다.
+    @Test
+    void 마지막_답변_채점은_마지막_답변_전용_maxTokens를_쓰고_종합_피드백을_이어_붙인다() {
+        // given
+        CodeReviewBedrockClient distinctClient = clientWith(BedrockConversePropertiesFixture.builder()
+                .codeReviewEndMaxTokens(2222)
+                .build());
+        given(bedrockRuntimeClient.converse(any(ConverseRequest.class))).willReturn(toolUseResponse(END_TOOL_NAME,
+                endInput("C", "예외를 삼키면 롤백되지 않는다는 점을 짚었어요.", "트랜잭션과 쿠폰 검증을 짚었어요.",
+                        "동시에 들어오는 요청은 따라가 보지 않았어요.", "같은 데이터를 두 요청이 함께 바꾸는 상황을 따라가 보세요.")));
+        CodeReviewAnswerCommand command = CodeReviewAnswerCommandFixture.answerOf(3, "예외를 그대로 던지겠어요.");
+
+        // when
+        CodeReviewEndEvaluation evaluation = distinctClient.evaluateEnd(command);
+
+        // then
+        ConverseRequest request = captureRequest();
+        assertAll(
+                () -> assertThat(request.inferenceConfig().maxTokens()).isEqualTo(2222),
+                () -> assertThat(request.toolConfig().toolChoice().tool().name()).isEqualTo(END_TOOL_NAME),
+                () -> assertThat(request.system().get(0).text())
+                        .isEqualTo(CodeReviewSystemMessages.end(command.problem())),
+                () -> assertThat(evaluation.rank()).isEqualTo(AnswerRank.C),
+                () -> assertThat(evaluation.feedback()).isEqualTo("예외를 삼키면 롤백되지 않는다는 점을 짚었어요."),
+                () -> assertThat(evaluation.totalFeedback()).isEqualTo("트랜잭션과 쿠폰 검증을 짚었어요. "
+                        + "동시에 들어오는 요청은 따라가 보지 않았어요. 같은 데이터를 두 요청이 함께 바꾸는 상황을 따라가 보세요.")
+        );
+    }
+
+    @Test
+    void 종합_피드백이_모두_비면_실패하고_한도를_넘으면_자른다() {
+        CodeReviewAnswerCommand command = CodeReviewAnswerCommandFixture.answerOf(3, "답변");
+        given(bedrockRuntimeClient.converse(any(ConverseRequest.class)))
+                .willReturn(toolUseResponse(END_TOOL_NAME, endInput("B", "피드백", " ", "", " ")));
+        assertThatThrownBy(() -> client.evaluateEnd(command))
+                .isInstanceOf(ExternalApiException.class)
+                .hasMessageContaining("종합 피드백");
+
+        given(bedrockRuntimeClient.converse(any(ConverseRequest.class)))
+                .willReturn(toolUseResponse(END_TOOL_NAME,
+                        endInput("B", "피드백", "가".repeat(1500), "나".repeat(1500), "")));
+        assertThat(client.evaluateEnd(command).totalFeedback()).hasSize(Interview.MAX_TOTAL_FEEDBACK_LENGTH);
+    }
+
     private CodeReviewBedrockClient clientWith(BedrockConverseProperties properties) {
         return new CodeReviewBedrockClient(new BedrockConverseClient(bedrockRuntimeClient, properties,
                 objectMapper()), properties);
@@ -223,6 +314,27 @@ class CodeReviewBedrockClientTest {
                 comment(5, "MINOR", List.of()))));
         input.put("answer_feedback", Document.fromString("트랜잭션과 쿠폰 검증을 짚었어요."));
         input.put("next_question", Document.fromString("같은 상품을 두 사람이 동시에 마지막 1개를 주문하면 어떻게 되나요?"));
+        return input;
+    }
+
+    private static Map<String, Document> answerInput(String rank, String feedback, String nextQuestion) {
+        Map<String, Document> input = new java.util.LinkedHashMap<>();
+        input.put("reasoning", Document.fromString("문제 파악 2, 근거 1"));
+        input.put("rank", Document.fromString(rank));
+        input.put("feedback", Document.fromString(feedback));
+        input.put("next_question", Document.fromString(nextQuestion));
+        return input;
+    }
+
+    private static Map<String, Document> endInput(String rank, String feedback, String strengths, String improvements,
+                                                  String learningDirection) {
+        Map<String, Document> input = new java.util.LinkedHashMap<>();
+        input.put("reasoning", Document.fromString("문제 파악 2, 근거 2"));
+        input.put("rank", Document.fromString(rank));
+        input.put("feedback", Document.fromString(feedback));
+        input.put("strengths", Document.fromString(strengths));
+        input.put("improvements", Document.fromString(improvements));
+        input.put("learning_direction", Document.fromString(learningDirection));
         return input;
     }
 

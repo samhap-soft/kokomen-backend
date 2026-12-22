@@ -66,12 +66,45 @@ public class CodeReviewInterviewController {
                 codeReviewInterviewFacadeService.findReviewResult(parseInterviewId(interviewId), memberAuth));
     }
 
+    // questionId는 면접 안 꼬리질문 순번(1~3)이다. 채점은 워커가 하고 결과는 답변 결과 조회로 폴링한다.
+    // 본문은 목처럼 값의 타입까지 보고 문구를 정하려고 JSON 그대로 받는다. 본문이 없으면 상태 검사 뒤 길이 오류(400)다.
+    @PostMapping("/{interviewId}/questions/{questionId}/answers")
+    public ResponseEntity<Void> submitAnswer(
+            @Authentication MemberAuth memberAuth,
+            @PathVariable String interviewId,
+            @PathVariable String questionId,
+            @RequestBody(required = false) JsonNode request
+    ) {
+        codeReviewInterviewFacadeService.submitAnswer(parseInterviewId(interviewId), parseQuestionOrder(questionId),
+                request, memberAuth);
+        return ResponseEntity.accepted().build();
+    }
+
+    @GetMapping("/{interviewId}/questions/{questionId}")
+    public ResponseEntity<CodeReviewStepResultResponse> findAnswerResult(
+            @Authentication MemberAuth memberAuth,
+            @PathVariable String interviewId,
+            @PathVariable String questionId
+    ) {
+        return ResponseEntity.ok(codeReviewInterviewFacadeService.findAnswerResult(parseInterviewId(interviewId),
+                parseQuestionOrder(questionId), memberAuth));
+    }
+
     // 면접을 가리키지 못하는 경로 값(숫자가 아님, 빈 값, long 범위 밖)은 잘못된 입력(400)이 아니라 없는 면접(404)으로 답한다.
     private static Long parseInterviewId(String interviewId) {
         try {
             return Long.parseLong(interviewId.trim());
         } catch (NumberFormatException e) {
             throw new NotFoundException(INTERVIEW_NOT_FOUND.getMessage());
+        }
+    }
+
+    // 질문을 가리키지 못하는 경로 값은 null로 넘긴다. 답변 제출에서는 지금 질문이 아니고(409), 결과 조회에서는 없는 질문이다(404).
+    private static Integer parseQuestionOrder(String questionId) {
+        try {
+            return Integer.parseInt(questionId.trim());
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 }
