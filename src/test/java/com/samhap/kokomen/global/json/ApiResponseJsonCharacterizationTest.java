@@ -12,6 +12,10 @@ import com.samhap.kokomen.global.dto.ErrorResponse;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.InterviewState;
 import com.samhap.kokomen.interview.domain.InterviewType;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewCommentVerdict;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewCorePointKind;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewDifficulty;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewLanguage;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignBlockKind;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignDifficulty;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignRequirementSource;
@@ -20,6 +24,14 @@ import com.samhap.kokomen.interview.service.dto.FeedbackResponse;
 import com.samhap.kokomen.interview.service.dto.InterviewResultResponse;
 import com.samhap.kokomen.interview.service.dto.InterviewSummaryResponse;
 import com.samhap.kokomen.interview.service.dto.RootQuestionReferenceAnswer;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewCommentEvaluationResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewCommentResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewCorePointResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewFeedbackResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewLineRangeResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewProblemResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewReportResponse;
+import com.samhap.kokomen.interview.service.dto.codereview.CodeReviewReportReviewResponse;
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignAnswerCompletedResponse;
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignConfirmedRequirementResponse;
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignDiagramResponse;
@@ -201,6 +213,42 @@ class ApiResponseJsonCharacterizationTest extends BaseTest {
                 "question":"전체 구조를 그려 주세요.","answer":"API 서버 뒤에 DB를 둡니다.",\
                 "diagram":{"blocks":[],"connections":[]},"answer_rank":"C","answer_feedback":"캐시가 빠졌다."}],\
                 "final_diagram":%s,"user_cur_score":1572}""".formatted(DIAGRAM_JSON));
+    }
+
+    // 줄 범위가 없는 핵심 포인트는 line_range 키가 없다(전역 non_null). 빈 총평과 빈 배열은 그대로 쓴다.
+    @Test
+    void 코드_리뷰_리포트는_is_found_이름과_줄_범위가_없는_핵심_포인트의_키_생략을_쓴다() throws Exception {
+        CodeReviewReportResponse response = new CodeReviewReportResponse(
+                42L, CodeReviewDifficulty.BASIC,
+                new CodeReviewProblemResponse("주문 생성 API 추가", "요구사항", "OrderService.java", CodeReviewLanguage.JAVA,
+                        "class A {}"),
+                61, "종합 피드백", "기대 기준",
+                new CodeReviewReportReviewResponse(List.of(new CodeReviewCommentResponse(2, 23, 23, "트랜잭션이 없어요.")),
+                        "", AnswerRank.B, "리뷰 피드백"),
+                List.of(new CodeReviewCorePointResponse(1, CodeReviewCorePointKind.BUG,
+                                new CodeReviewLineRangeResponse(23, 23), "트랜잭션 없음", true, List.of(2)),
+                        new CodeReviewCorePointResponse(2, CodeReviewCorePointKind.IMPROVEMENT, null, "구조 개선", false,
+                                List.of())),
+                List.of(new CodeReviewCommentEvaluationResponse(2, CodeReviewCommentVerdict.MATCHED, List.of(1),
+                        "짚었어요.")),
+                1, 2, 0,
+                List.of(new CodeReviewFeedbackResponse(1, "질문", "답변", AnswerRank.C, "피드백")),
+                110, 100);
+
+        assertThat(objectMapper.writeValueAsString(response)).isEqualTo("""
+                {"interview_id":42,"difficulty":"BASIC","problem":{"title":"주문 생성 API 추가","description":"요구사항",\
+                "file_name":"OrderService.java","language":"JAVA","code":"class A {}"},"total_score":61,\
+                "total_feedback":"종합 피드백","difficulty_comment":"기대 기준",\
+                "review":{"comments":[{"comment_id":2,"start_line":23,"end_line":23,"body":"트랜잭션이 없어요."}],\
+                "summary":"","answer_rank":"B","answer_feedback":"리뷰 피드백"},\
+                "core_points":[{"id":1,"kind":"BUG","line_range":{"start_line":23,"end_line":23},\
+                "description":"트랜잭션 없음","is_found":true,"matched_comment_ids":[2]},\
+                {"id":2,"kind":"IMPROVEMENT","description":"구조 개선","is_found":false,"matched_comment_ids":[]}],\
+                "comment_evaluations":[{"comment_id":2,"verdict":"MATCHED","matched_point_ids":[1],"reason":"짚었어요."}],\
+                "core_found_count":1,"core_total_count":2,"extra_valid_count":0,\
+                "feedbacks":[{"question_id":1,"question":"질문","answer":"답변",\
+                "answer_rank":"C","answer_feedback":"피드백"}],\
+                "user_cur_score":110,"user_prev_score":100}""");
     }
 
     @Test

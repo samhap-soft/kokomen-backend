@@ -1,0 +1,8 @@
+{
+  "proceed_state": "COMPLETED",
+  "interview_state": "IN_PROGRESS",
+  "stage": "FOLLOW_UP",
+  "cur_answer_rank": "B",
+  "next_question_id": 1,
+  "next_question": "같은 상품을 두 사람이 동시에 마지막 1개를 주문하면 어떻게 되나요?"
+}

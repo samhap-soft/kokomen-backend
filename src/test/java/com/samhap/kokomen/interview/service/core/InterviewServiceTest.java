@@ -4,6 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.samhap.kokomen.answer.domain.Answer;
 import com.samhap.kokomen.answer.domain.AnswerMemoState;
@@ -20,11 +24,14 @@ import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.fixture.answer.AnswerFixtureBuilder;
 import com.samhap.kokomen.global.fixture.answer.AnswerLikeFixtureBuilder;
 import com.samhap.kokomen.global.fixture.answer.AnswerMemoFixtureBuilder;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewSeedProblem;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.InterviewLikeFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignAnswerFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemTestSupport;
@@ -52,6 +59,7 @@ import com.samhap.kokomen.interview.repository.systemdesign.SystemDesignQuestion
 import com.samhap.kokomen.interview.service.dto.InterviewResultResponse;
 import com.samhap.kokomen.interview.service.dto.InterviewSummaryResponse;
 import com.samhap.kokomen.interview.service.dto.RootQuestionReferenceAnswer;
+import com.samhap.kokomen.interview.service.social.InterviewViewCountService;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
 import jakarta.persistence.EntityManagerFactory;
@@ -65,12 +73,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.redisson.client.codec.Codec;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.domain.Sort.Direction;
 
 class InterviewServiceTest extends BaseTest {
+
+    // MySQL이 정규화한 SQL(DIGEST_TEXT)에서 답변 메모 테이블을 읽은 문장
+    private static final String ANSWER_MEMO_DIGEST = "%`answer_memo`%";
 
     @Autowired
     private InterviewService interviewService;
@@ -101,7 +113,11 @@ class InterviewServiceTest extends BaseTest {
     @Autowired
     private SystemDesignProblemTestSupport systemDesignProblemTestSupport;
     @Autowired
+    private CodeReviewInterviewTestSupport codeReviewInterviewTestSupport;
+    @Autowired
     private EntityManagerFactory entityManagerFactory;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
 
     @Test
     void 좋아요를_누르지_않은_인터뷰에_대해_좋아요를_취소하면_예외가_발생한다() {
@@ -998,6 +1014,140 @@ class InterviewServiceTest extends BaseTest {
     }
 
     @Test
+    void 코드_리뷰_면접은_기존_결과_조회_진행_확인_좋아요_취소에서_존재하지_않는_인터뷰로_거절한다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview interview = interviewRepository.save(InterviewFixtureBuilder.codeReview()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(0)
+                .finishedAt(LocalDateTime.now())
+                .build());
+        MemberAuth memberAuth = new MemberAuth(member.getId());
+        ClientIp clientIp = new ClientIp("0.0.0.0");
+
+        // when & then
+        assertAll(
+                () -> assertThatThrownBy(() -> interviewService.findMyInterviewResult(interview.getId(), memberAuth,
+                        clientIp))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다."),
+                () -> assertThatThrownBy(() -> interviewService.findOtherMemberInterviewResult(interview.getId(),
+                        MemberAuth.notAuthenticated(), clientIp))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다."),
+                () -> assertThatThrownBy(() -> interviewService.checkInterview(interview.getId(), InterviewMode.TEXT,
+                        memberAuth, clientIp))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다."),
+                () -> assertThatThrownBy(() -> interviewService.unlikeInterview(interview.getId(), memberAuth))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다.")
+        );
+    }
+
+    // 코드 리뷰도 question 행이 없어, 막지 않으면 진행 중인 면접의 진행 확인이 마지막 질문을 꺼내다 500이 난다.
+    @Test
+    void 진행_중인_코드_리뷰_면접은_기존_진행_확인에서_존재하지_않는_인터뷰로_거절한다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview interview = interviewRepository.save(InterviewFixtureBuilder.codeReview().member(member).build());
+
+        // when & then
+        assertThatThrownBy(() -> interviewService.checkInterview(interview.getId(), InterviewMode.TEXT,
+                new MemberAuth(member.getId()), new ClientIp("0.0.0.0")))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("존재하지 않는 인터뷰입니다.");
+    }
+
+    @Test
+    void 비회원이_코드_리뷰_면접_id로_기존_결과_조회와_진행_확인을_하면_존재하지_않는_인터뷰로_거절한다() {
+        // given
+        ClientIp clientIp = new ClientIp("127.0.0.1");
+        Interview interview = interviewRepository.save(InterviewFixtureBuilder.codeReview()
+                .member(null)
+                .guestIp(clientIp.address())
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(0)
+                .finishedAt(LocalDateTime.now())
+                .build());
+
+        // when & then
+        assertAll(
+                () -> assertThatThrownBy(() -> interviewService.findMyInterviewResult(interview.getId(),
+                        MemberAuth.notAuthenticated(), clientIp))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다."),
+                () -> assertThatThrownBy(() -> interviewService.checkInterview(interview.getId(), InterviewMode.TEXT,
+                        MemberAuth.notAuthenticated(), clientIp))
+                        .isInstanceOf(BadRequestException.class)
+                        .hasMessage("존재하지 않는 인터뷰입니다.")
+        );
+    }
+
+    // code_review_interview 행(문제 제목·답변 수)은 다음 커밋들에서 붙는다. 지금은 면접 행만 있어 기본 문구와 답변 수 0이다.
+    @Test
+    void 내_면접_목록에_코드_리뷰_면접이_타입과_함께_보인다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        RootQuestion rootQuestion = rootQuestionRepository.save(RootQuestionFixtureBuilder.builder().build());
+        Interview categoryInterview = interviewRepository.save(
+                InterviewFixtureBuilder.builder().member(member).rootQuestion(rootQuestion).build());
+        questionRepository.save(QuestionFixtureBuilder.builder()
+                .interview(categoryInterview).content(rootQuestion.getContent()).build());
+        Interview codeReviewInterview = interviewRepository.save(
+                InterviewFixtureBuilder.codeReview().member(member).build());
+
+        // when
+        List<InterviewSummaryResponse> responses = interviewService.findMyInterviews(new MemberAuth(member.getId()),
+                null, PageRequest.of(0, 10, Sort.by(Direction.DESC, "id")));
+
+        // then
+        assertThat(responses)
+                .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewType,
+                        InterviewSummaryResponse::interviewCategory, InterviewSummaryResponse::rootQuestion,
+                        InterviewSummaryResponse::maxQuestionCount, InterviewSummaryResponse::curAnswerCount)
+                .containsExactly(
+                        tuple(codeReviewInterview.getId(), InterviewType.CODE_REVIEW, "코드 리뷰", "코드 리뷰 면접", 4, 0),
+                        tuple(categoryInterview.getId(), InterviewType.CATEGORY_BASED,
+                                rootQuestion.getCategory().getTitle(), rootQuestion.getContent(), 3, 0));
+    }
+
+    @Test
+    void 다른_회원_면접_목록과_전체_페이지_수에_끝난_코드_리뷰_면접이_들어간다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        RootQuestion rootQuestion = rootQuestionRepository.save(RootQuestionFixtureBuilder.builder().build());
+        for (int i = 0; i < 3; i++) {
+            interviewRepository.save(InterviewFixtureBuilder.builder()
+                    .member(member).rootQuestion(rootQuestion).interviewState(InterviewState.FINISHED).totalScore(10)
+                    .finishedAt(LocalDateTime.now()).build());
+        }
+        Interview codeReview = interviewRepository.save(InterviewFixtureBuilder.codeReview()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(0)
+                .finishedAt(LocalDateTime.now())
+                .build());
+
+        // when
+        InterviewSummaryResponses responses = interviewService.findOtherMemberInterviews(member.getId(),
+                MemberAuth.notAuthenticated(), PageRequest.of(0, 3, Sort.by(Direction.DESC, "id")));
+
+        // then
+        assertAll(
+                () -> assertThat(responses.interviewSummaries())
+                        .extracting(InterviewSummaryResponse::interviewId)
+                        .startsWith(codeReview.getId()),
+                () -> assertThat(responses.interviewSummaries())
+                        .filteredOn(summary -> summary.interviewType() == InterviewType.CODE_REVIEW)
+                        .extracting(InterviewSummaryResponse::interviewCategory, InterviewSummaryResponse::rootQuestion)
+                        .containsExactly(tuple("코드 리뷰", "코드 리뷰 면접")),
+                () -> assertThat(responses.totalPageCount()).isEqualTo(2L)
+        );
+    }
+
+    @Test
     void 내_면접_목록의_시스템_설계_행은_문제_제목과_저장된_답변_수를_보인다() {
         // given
         Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
@@ -1241,6 +1391,158 @@ class InterviewServiceTest extends BaseTest {
         );
     }
 
+    // 답변 수는 저장된 꼬리질문 답변 수에 평가가 끝난 리뷰 1을 더한 값이다(리뷰도 한 번의 답이다). 평가 중인 리뷰는 세지 않는다.
+    @Test
+    void 내_면접_목록의_코드_리뷰_행은_문제_제목과_평가가_끝난_리뷰를_더한_답변_수를_보인다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview submitted = codeReviewInterviewTestSupport.saveSubmittedReview(member).getInterview();
+        Interview followUp = codeReviewInterviewTestSupport.saveEvaluatedReview(member, 1).getInterview();
+        Interview finished = codeReviewInterviewTestSupport.saveFinished(member).getInterview();
+
+        // when
+        List<InterviewSummaryResponse> responses = interviewService.findMyInterviews(new MemberAuth(member.getId()),
+                null, PageRequest.of(0, 10, Sort.by(Direction.DESC, "id")));
+
+        // then
+        assertThat(responses)
+                .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::rootQuestion,
+                        InterviewSummaryResponse::curAnswerCount, InterviewSummaryResponse::maxQuestionCount)
+                .containsExactly(
+                        tuple(finished.getId(), CodeReviewSeedProblem.TITLE, 4, 4),
+                        tuple(followUp.getId(), CodeReviewSeedProblem.TITLE, 2, 4),
+                        tuple(submitted.getId(), CodeReviewSeedProblem.TITLE, 0, 4));
+    }
+
+    @Test
+    void 다른_회원_면접_목록의_코드_리뷰_행은_문제_제목을_보이고_score는_등급_점수_합이다() {
+        // given
+        Member readerMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Member targetMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview finished = codeReviewInterviewTestSupport.saveFinished(targetMember).getInterview();
+
+        // when
+        InterviewSummaryResponses responses = interviewService.findOtherMemberInterviews(targetMember.getId(),
+                new MemberAuth(readerMember.getId()), PageRequest.of(0, 10, Sort.by(Direction.DESC, "id")));
+
+        // then
+        assertThat(responses.interviewSummaries())
+                .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewType,
+                        InterviewSummaryResponse::rootQuestion, InterviewSummaryResponse::score)
+                .containsExactly(tuple(finished.getId(), InterviewType.CODE_REVIEW, CodeReviewSeedProblem.TITLE,
+                        CodeReviewInterviewTestSupport.FINISHED_TOTAL_SCORE));
+    }
+
+    @Test
+    void 코드_리뷰_행이_없는_코드_리뷰_면접은_기본_문구와_답변_수_0을_보인다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        // interview 행만 있고 code_review_interview 행은 없다.
+        codeReviewInterviewTestSupport.saveFinishedInterviewRowOnly(member, 0);
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+
+        // when
+        List<InterviewSummaryResponse> mine = interviewService.findMyInterviews(new MemberAuth(member.getId()), null,
+                pageRequest);
+        InterviewSummaryResponses ofOtherMember = interviewService.findOtherMemberInterviews(member.getId(),
+                MemberAuth.notAuthenticated(), pageRequest);
+
+        // then
+        assertAll(
+                () -> assertThat(mine)
+                        .extracting(InterviewSummaryResponse::rootQuestion, InterviewSummaryResponse::curAnswerCount)
+                        .containsExactly(tuple("코드 리뷰 면접", 0)),
+                () -> assertThat(ofOtherMember.interviewSummaries())
+                        .extracting(InterviewSummaryResponse::rootQuestion)
+                        .containsExactly("코드 리뷰 면접")
+        );
+    }
+
+    @Test
+    void 목록에_코드_리뷰_행이_여러_개여도_코드_리뷰_조회는_한_번만_나간다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        codeReviewInterviewTestSupport.saveEvaluatedReview(member, 1);
+        codeReviewInterviewTestSupport.saveFinished(member);
+        codeReviewInterviewTestSupport.saveFinished(member);
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+
+        // when
+        long myListSelectCount = countCodeReviewSelects(() -> interviewService.findMyInterviews(
+                new MemberAuth(member.getId()), null, pageRequest));
+        long memberListSelectCount = countCodeReviewSelects(() -> interviewService.findOtherMemberInterviews(
+                member.getId(), MemberAuth.notAuthenticated(), pageRequest));
+
+        // then
+        assertAll(
+                () -> assertThat(myListSelectCount).isOne(),
+                () -> assertThat(memberListSelectCount).isOne()
+        );
+    }
+
+    // 코드 리뷰 면접에는 조회수(다른 회원의 결과 조회)도 답변 메모도 없다. 목록의 코드 리뷰 행은 조회수를 Redis에서 찾지 않고 메모 쿼리도
+    // 보내지 않는다(교차 리뷰 #9). 끝난 행은 조회수가 면접 행의 값(0)이고 메모는 0·없음이다. 진행 중인 행은 전과 같이 null이다.
+    @Test
+    void 목록의_코드_리뷰_행은_조회수_Redis와_답변_메모_쿼리_없이_빈_값을_준다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Member readerMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview inProgress = codeReviewInterviewTestSupport.saveEvaluatedReview(member, 1).getInterview();
+        Interview finished = codeReviewInterviewTestSupport.saveFinished(member).getInterview();
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+        long memoStatementsBefore = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST);
+
+        // when
+        List<InterviewSummaryResponse> mine = interviewService.findMyInterviews(new MemberAuth(member.getId()), null,
+                pageRequest);
+        InterviewSummaryResponses ofOtherMember = interviewService.findOtherMemberInterviews(member.getId(),
+                new MemberAuth(readerMember.getId()), pageRequest);
+
+        // then
+        long memoStatements = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST) - memoStatementsBefore;
+        assertAll(
+                () -> assertThat(memoStatements).isZero(),
+                () -> verify(redissonClient, never()).getBucket(
+                        startsWith(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX), any(Codec.class)),
+                () -> assertThat(mine)
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount,
+                                InterviewSummaryResponse::hasTempAnswerMemo)
+                        .containsExactly(tuple(finished.getId(), 0L, 0, false),
+                                tuple(inProgress.getId(), null, null, null)),
+                () -> assertThat(ofOtherMember.interviewSummaries())
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount)
+                        .containsExactly(tuple(finished.getId(), 0L, 0))
+        );
+    }
+
+    @Test
+    void 코드_리뷰_행이_없는_페이지는_코드_리뷰_조회를_하지_않는다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview interview = interviewRepository.save(InterviewFixtureBuilder.systemDesign()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(30)
+                .finishedAt(LocalDateTime.now())
+                .build());
+        saveSystemDesignInterview(interview, 6, 6);
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+
+        // when
+        long myListSelectCount = countCodeReviewSelects(() -> interviewService.findMyInterviews(
+                new MemberAuth(member.getId()), null, pageRequest));
+        long memberListSelectCount = countCodeReviewSelects(() -> interviewService.findOtherMemberInterviews(
+                member.getId(), MemberAuth.notAuthenticated(), pageRequest));
+
+        // then
+        assertAll(
+                () -> assertThat(myListSelectCount).isZero(),
+                () -> assertThat(memberListSelectCount).isZero()
+        );
+    }
+
     // 기준 질문 1~questionCount번을 내고 그중 앞에서부터 answerCount개에 답한 system_design_interview 행을 저장한다.
     private void saveSystemDesignInterview(Interview interview, int questionCount, int answerCount) {
         SystemDesignProblem problem = systemDesignProblemTestSupport.saveProblem();
@@ -1283,6 +1585,28 @@ class InterviewServiceTest extends BaseTest {
                 .sum();
         long fetchCount = Arrays.stream(statistics.getEntityNames())
                 .filter(entityName -> entityName.contains("SystemDesign"))
+                .mapToLong(entityName -> statistics.getEntityStatistics(entityName).getFetchCount())
+                .sum();
+        statistics.clear();
+        return queryCount + fetchCount;
+    }
+
+    // 코드 리뷰 테이블을 읽은 SELECT 수(countSystemDesignSelects와 같은 방법).
+    private long countCodeReviewSelects(Runnable action) {
+        Statistics statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        statistics.clear();
+        statistics.setStatisticsEnabled(true);
+        try {
+            action.run();
+        } finally {
+            statistics.setStatisticsEnabled(false);
+        }
+        long queryCount = Arrays.stream(statistics.getQueries())
+                .filter(query -> query.contains("CodeReview") || query.contains("code_review"))
+                .mapToLong(query -> statistics.getQueryStatistics(query).getExecutionCount())
+                .sum();
+        long fetchCount = Arrays.stream(statistics.getEntityNames())
+                .filter(entityName -> entityName.contains("CodeReview"))
                 .mapToLong(entityName -> statistics.getEntityStatistics(entityName).getFetchCount())
                 .sum();
         statistics.clear();

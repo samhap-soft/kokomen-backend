@@ -95,4 +95,45 @@ class InterviewTest {
                 () -> assertThat(interview.getFinishedAt()).isNull()
         );
     }
+
+    @Test
+    void 코드_리뷰_면접은_루트_질문_없이도_표시_카테고리와_질문을_돌려준다() {
+        // given
+        Interview interview = InterviewFixtureBuilder.codeReview().build();
+
+        // when & then
+        assertAll(
+                () -> assertThat(interview.getRootQuestion()).isNull(),
+                () -> assertThat(interview.isCodeReview()).isTrue(),
+                () -> assertThat(interview.isSystemDesign()).isFalse(),
+                () -> assertThat(interview.getDisplayCategory()).isEqualTo("코드 리뷰"),
+                () -> assertThat(interview.getDisplayQuestion()).isEqualTo("코드 리뷰 면접")
+        );
+    }
+
+    @Test
+    void 코드_리뷰_면접은_루트_질문_없이_텍스트_4문항으로_만든다() {
+        // given
+        Member member = MemberFixtureBuilder.builder().id(1L).build();
+
+        // when
+        Interview interview = Interview.forCodeReview(member);
+
+        // then
+        assertAll(
+                () -> assertThat(interview.getMember()).isSameAs(member),
+                () -> assertThat(interview.getRootQuestion()).isNull(),
+                () -> assertThat(interview.getGeneratedQuestion()).isNull(),
+                () -> assertThat(interview.getGuestIp()).isNull(),
+                () -> assertThat(interview.getInterviewType()).isEqualTo(InterviewType.CODE_REVIEW),
+                () -> assertThat(interview.getInterviewMode()).isEqualTo(InterviewMode.TEXT),
+                () -> assertThat(interview.getMaxQuestionCount()).isEqualTo(4),
+                () -> assertThat(interview.getInterviewState()).isEqualTo(InterviewState.IN_PROGRESS),
+                () -> assertThat(interview.getTotalFeedback()).isNull(),
+                () -> assertThat(interview.getTotalScore()).isNull(),
+                () -> assertThat(interview.getLikeCount()).isZero(),
+                () -> assertThat(interview.getViewCount()).isZero(),
+                () -> assertThat(interview.getFinishedAt()).isNull()
+        );
+    }
 }

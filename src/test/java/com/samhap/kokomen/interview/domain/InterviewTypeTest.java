@@ -19,4 +19,9 @@ class InterviewTypeTest {
                 InterviewType.LIVE_CODING,
                 InterviewType.PERSONALITY);
     }
+
+    @Test
+    void 코드_리뷰_면접은_꼬리_질문_흐름이_아니다() {
+        assertThat(InterviewType.CODE_REVIEW.isTailQuestionFlow()).isFalse();
+    }
 }

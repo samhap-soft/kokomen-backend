@@ -8,6 +8,7 @@ public enum InterviewType {
     LIVE_CODING,
     PERSONALITY,
     SYSTEM_DESIGN,
+    CODE_REVIEW,
     ;
 
     /**

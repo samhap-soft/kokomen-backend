@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.domain;
 import com.samhap.kokomen.global.domain.BaseEntity;
 import com.samhap.kokomen.global.dto.ClientIp;
 import com.samhap.kokomen.global.exception.BadRequestException;
+import com.samhap.kokomen.interview.domain.codereview.CodeReviewInterview;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignInterview;
 import com.samhap.kokomen.member.domain.Member;
 import jakarta.persistence.Column;
@@ -40,6 +41,8 @@ public class Interview extends BaseEntity {
     private static final String RESUME_BASED_DISPLAY_CATEGORY = "이력서 기반";
     private static final String SYSTEM_DESIGN_DISPLAY_CATEGORY = "시스템 설계";
     private static final String SYSTEM_DESIGN_DISPLAY_QUESTION = "시스템 설계 면접";
+    private static final String CODE_REVIEW_DISPLAY_CATEGORY = "코드 리뷰";
+    private static final String CODE_REVIEW_DISPLAY_QUESTION = "코드 리뷰 면접";
 
     @Column(name = "id")
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -154,6 +157,14 @@ public class Interview extends BaseEntity {
                 InterviewMode.TEXT, InterviewType.SYSTEM_DESIGN, null, null, 0L, 0L, null, null);
     }
 
+    /**
+     * 루트 질문 없이 시작하는 코드 리뷰 면접(리뷰 1번 + 꼬리질문 3개). 문제·단계·리뷰는 code_review_interview 행이 갖는다.
+     */
+    public static Interview forCodeReview(Member member) {
+        return new Interview(null, member, null, CodeReviewInterview.MAX_QUESTION_COUNT, InterviewState.IN_PROGRESS,
+                InterviewMode.TEXT, InterviewType.CODE_REVIEW, null, null, 0L, 0L, null, null);
+    }
+
     private void validateMaxQuestionCount(Integer maxQuestionCount) {
         if (maxQuestionCount < MIN_ALLOWED_MAX_QUESTION_COUNT || maxQuestionCount > MAX_ALLOWED_MAX_QUESTION_COUNT) {
             throw new BadRequestException(
@@ -208,12 +219,19 @@ public class Interview extends BaseEntity {
         return this.interviewType == InterviewType.SYSTEM_DESIGN;
     }
 
+    public boolean isCodeReview() {
+        return this.interviewType == InterviewType.CODE_REVIEW;
+    }
+
     public String getDisplayCategory() {
         if (isResumeBased()) {
             return RESUME_BASED_DISPLAY_CATEGORY;
         }
         if (isSystemDesign()) {
             return SYSTEM_DESIGN_DISPLAY_CATEGORY;
+        }
+        if (isCodeReview()) {
+            return CODE_REVIEW_DISPLAY_CATEGORY;
         }
         return rootQuestion.getCategory().getTitle();
     }
@@ -224,6 +242,10 @@ public class Interview extends BaseEntity {
         }
         if (isSystemDesign()) {
             return SYSTEM_DESIGN_DISPLAY_QUESTION;
+        }
+        // 문제 제목은 목록 조회가 code_review_interview 행에서 따로 읽는다. 행이 없을 때의 기본 문구다.
+        if (isCodeReview()) {
+            return CODE_REVIEW_DISPLAY_QUESTION;
         }
         return rootQuestion.getContent();
     }

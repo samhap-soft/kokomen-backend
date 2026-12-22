@@ -87,6 +87,7 @@ enum InterviewPromptProfile {
             case PERSONALITY -> PERSONALITY;
             case CATEGORY_BASED, RESUME_BASED -> GENERAL;
             case SYSTEM_DESIGN -> throw new IllegalStateException("시스템 설계 면접은 꼬리 질문 프롬프트를 쓰지 않습니다.");
+            case CODE_REVIEW -> throw new IllegalStateException("코드 리뷰 면접은 꼬리 질문 프롬프트를 쓰지 않습니다.");
         };
     }
 

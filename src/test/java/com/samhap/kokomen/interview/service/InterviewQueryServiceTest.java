@@ -117,4 +117,22 @@ class InterviewQueryServiceTest extends BaseTest {
                 .hasMessage("존재하지 않는 인터뷰입니다.");
         assertThat(interviewRepository.findById(interview.getId()).orElseThrow().getLikeCount()).isZero();
     }
+
+    @Test
+    void 코드_리뷰_면접에는_좋아요를_누를_수_없다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview interview = interviewRepository.save(InterviewFixtureBuilder.codeReview()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(0)
+                .finishedAt(LocalDateTime.now())
+                .build());
+
+        // when & then
+        assertThatThrownBy(() -> interviewQueryService.likeInterview(interview.getId(), new MemberAuth(member.getId())))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("존재하지 않는 인터뷰입니다.");
+        assertThat(interviewRepository.findById(interview.getId()).orElseThrow().getLikeCount()).isZero();
+    }
 }

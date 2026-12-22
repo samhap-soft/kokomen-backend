@@ -120,4 +120,51 @@ class BedrockToolSchemaRendererTest {
         arrayNode.forEach(value -> values.add(value.asString()));
         return values;
     }
+
+    // 코드 리뷰 평가는 코멘트·핵심 포인트 번호를 정수로 받는다. 문자열로 받으면 "1, 3"·"[1]"처럼 모양이 흔들린다.
+    @Test
+    void 정수_필드와_정수_배열_필드를_그리고_객체_배열_원소에도_쓴다() throws Exception {
+        // given
+        ToolSchema schema = new ToolSchema("submit_ids", "번호를 제출한다.", List.of(
+                ToolField.requiredInteger("comment_id", "코멘트 번호."),
+                ToolField.requiredIntegerArray("matched_point_ids", "짚은 핵심 포인트 번호. 없으면 빈 배열."),
+                ToolField.requiredObjectArray("items", "원소.", List.of(
+                        ToolField.requiredInteger("id", "번호."),
+                        ToolField.requiredIntegerArray("ids", "번호들.")))));
+
+        // when
+        JsonNode inputSchema = inputSchema(BedrockToolSchemaRenderer.render(schema));
+
+        // then
+        assertAll(
+                () -> assertThat(inputSchema).isEqualTo(objectMapper.readTree("""
+                        {
+                          "type": "object",
+                          "properties": {
+                            "comment_id": {"type": "integer", "description": "코멘트 번호."},
+                            "matched_point_ids": {
+                              "type": "array",
+                              "description": "짚은 핵심 포인트 번호. 없으면 빈 배열.",
+                              "items": {"type": "integer"}
+                            },
+                            "items": {
+                              "type": "array",
+                              "description": "원소.",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {"type": "integer", "description": "번호."},
+                                  "ids": {"type": "array", "description": "번호들.", "items": {"type": "integer"}}
+                                },
+                                "required": ["id", "ids"]
+                              }
+                            }
+                          },
+                          "required": ["comment_id", "matched_point_ids", "items"]
+                        }
+                        """)),
+                () -> assertThat(schema.fields().get(1).isObjectArray()).isFalse(),
+                () -> assertThat(schema.fields().get(2).isObjectArray()).isTrue()
+        );
+    }
 }

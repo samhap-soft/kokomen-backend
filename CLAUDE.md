@@ -87,6 +87,7 @@ interview/service/
 ├── social/     # InterviewLikeService, InterviewViewCountService
 ├── infra/      # InterviewSchedulerService, InterviewProceedBedrockFlowAsyncService
 ├── systemdesign/       # System design interview services (non-facade)
+├── codereview/         # Code review interview services (non-facade)
 └── dto/
 ```
 

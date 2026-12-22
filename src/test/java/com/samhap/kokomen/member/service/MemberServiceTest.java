@@ -407,6 +407,42 @@ class MemberServiceTest extends BaseTest {
                 .containsExactly(tuple(member.getId(), 2));
     }
 
+    // 코드 리뷰도 시스템 설계처럼 스트릭·랭킹 완료 면접 수 쿼리를 바꾸지 않고 그대로 포함한다.
+    @Test
+    void 끝난_코드_리뷰_면접도_스트릭에_들어간다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        LocalDate today = LocalDate.now();
+        createFinishedCodeReviewInterview(member, today);
+
+        // when
+        MemberStreakResponse result = memberService.findMemberStreaks(new MemberAuth(member.getId()),
+                today.minusMonths(1), today.plusMonths(1));
+
+        // then
+        assertThat(result.dailyCounts()).hasSize(1);
+        assertThat(result.dailyCounts().get(0).date()).isEqualTo(today);
+        assertThat(result.dailyCounts().get(0).count()).isEqualTo(1L);
+        assertThat(result.currentStreak()).isEqualTo(1);
+    }
+
+    @Test
+    void 끝난_코드_리뷰_면접도_랭킹의_완료_면접_수에_들어간다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        RootQuestion rootQuestion = rootQuestionRepository.save(RootQuestionFixtureBuilder.builder().build());
+        createFinishedInterview(member, rootQuestion, LocalDate.now());
+        createFinishedCodeReviewInterview(member, LocalDate.now());
+
+        // when
+        List<RankingResponse> rankings = memberService.findRanking(PageRequest.of(0, 10));
+
+        // then
+        assertThat(rankings)
+                .extracting(RankingResponse::id, RankingResponse::finishedInterviewCount)
+                .containsExactly(tuple(member.getId(), 2));
+    }
+
     @Test
     void 관리자는_관리자_검증을_통과한다() {
         // given
@@ -441,6 +477,16 @@ class MemberServiceTest extends BaseTest {
 
     private void createFinishedSystemDesignInterview(Member member, LocalDate finishedDate) {
         interviewRepository.save(InterviewFixtureBuilder.systemDesign()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalFeedback("테스트 피드백")
+                .totalScore(0)
+                .finishedAt(finishedDate.atTime(12, 0))
+                .build());
+    }
+
+    private void createFinishedCodeReviewInterview(Member member, LocalDate finishedDate) {
+        interviewRepository.save(InterviewFixtureBuilder.codeReview()
                 .member(member)
                 .interviewState(InterviewState.FINISHED)
                 .totalFeedback("테스트 피드백")

@@ -15,7 +15,8 @@ import software.amazon.awssdk.services.bedrockruntime.model.ToolSpecification;
 
 /**
  * provider 중립 {@link ToolSchema}를 Bedrock Converse {@link ToolConfiguration}으로 변환한다.
- * 필드는 string(enum 포함)과 원소가 객체인 배열만 그린다. 배열 원소의 객체는 도구 입력 최상위와 같은 모양(type·properties·required)이다.
+ * 필드는 string(enum 포함), integer, 원소가 integer인 배열, 원소가 객체인 배열을 그린다. 배열 원소의 객체는 도구 입력 최상위와 같은
+ * 모양(type·properties·required)이다.
  * 글자 수·개수 같은 제한은 설명에만 적고 스키마 키워드(maxLength·maxItems)로 넣지 않는다. 응답은 서버가 다시 검사한다.
  * 지정한 도구를 반드시 호출하도록 tool_choice를 강제한다.
  */
@@ -60,18 +61,30 @@ public final class BedrockToolSchemaRenderer {
 
     private static Document renderField(ToolField field) {
         Map<String, Document> property = new LinkedHashMap<>();
-        if (field.isObjectArray()) {
-            property.put("type", Document.fromString("array"));
-            property.put("description", Document.fromString(field.description()));
-            property.put("items", objectSchema(field.itemFields()));
-            return Document.fromMap(property);
-        }
-        property.put("type", Document.fromString("string"));
-        property.put("description", Document.fromString(field.description()));
-        if (field.enumValues() != null) {
-            property.put("enum", Document.fromList(field.enumValues().stream()
-                    .map(Document::fromString)
-                    .toList()));
+        switch (field.type()) {
+            case OBJECT_ARRAY -> {
+                property.put("type", Document.fromString("array"));
+                property.put("description", Document.fromString(field.description()));
+                property.put("items", objectSchema(field.itemFields()));
+            }
+            case INTEGER_ARRAY -> {
+                property.put("type", Document.fromString("array"));
+                property.put("description", Document.fromString(field.description()));
+                property.put("items", Document.fromMap(Map.of("type", Document.fromString("integer"))));
+            }
+            case INTEGER -> {
+                property.put("type", Document.fromString("integer"));
+                property.put("description", Document.fromString(field.description()));
+            }
+            case STRING -> {
+                property.put("type", Document.fromString("string"));
+                property.put("description", Document.fromString(field.description()));
+                if (field.enumValues() != null) {
+                    property.put("enum", Document.fromList(field.enumValues().stream()
+                            .map(Document::fromString)
+                            .toList()));
+                }
+            }
         }
         return Document.fromMap(property);
     }
