@@ -1,7 +1,9 @@
 package com.samhap.kokomen.interview.service.infra;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -13,6 +15,7 @@ import com.samhap.kokomen.answer.repository.AnswerRepository;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.fixture.answer.AnswerFixtureBuilder;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.interview.BedrockResponseFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
@@ -69,6 +72,8 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
     private RootQuestionRepository rootQuestionRepository;
     @Autowired
     private TokenRepository tokenRepository;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     private InterviewProceedBedrockFlowAsyncService asyncService;
 
@@ -175,6 +180,54 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         assertThat(readFreeTokenCount(member)).isZero();
     }
 
+    // 저장 트랜잭션(답변·다음 질문·차감)이 커밋된 뒤 토큰 락 해제만 실패한 경우다. 결과와 차감은 이미 함께 커밋됐으므로 진행 상태는
+    // COMPLETED다. 실패로 적으면 폴링은 Redis를 먼저 봐 저장된 단계를 LLM_FAILED로 보이고, 다시 낸 답은 "현재 질문이 아니다"로 거절된다.
+    @Test
+    void 차감_뒤_락_해제가_실패해도_V2_폴링은_COMPLETED다() {
+        // given
+        given(interviewProceedBedrockClient.requestToBedrock(any()))
+                .willReturn(BedrockResponseFixtureBuilder.builder().buildProceed());
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        raceTestSupport.failLockReleaseOnce(CodeReviewRaceTestSupport.tokenLockKey(member.getId()));
+
+        // when
+        InterviewProceedState proceedState = proceed(member, curQuestion);
+
+        // then
+        assertAll(
+                () -> assertThat(proceedState).isEqualTo(InterviewProceedState.COMPLETED),
+                () -> assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isPresent(),
+                () -> assertThat(questionRepository.countByInterview(curQuestion.getInterview())).isEqualTo(3),
+                () -> assertThat(readFreeTokenCount(member)).isZero()
+        );
+    }
+
+    // 비회원 면접은 차감할 토큰이 없어 토큰 락을 잡지 않는다. 토큰 락은 회원 id를 키로 쓰므로 비회원 경로가 그 락을 잡으면 키를 만들지 못해
+    // 저장이 실패한다.
+    @Test
+    void 비회원_답변은_토큰_락_없이_저장하고_COMPLETED다() {
+        // given
+        given(interviewProceedBedrockClient.requestToBedrock(any()))
+                .willReturn(BedrockResponseFixtureBuilder.builder().buildProceed());
+        Question curQuestion = saveCurrentQuestion(null, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+
+        // when
+        asyncService.proceedInterviewByBedrockFlowAsync(null, createQuestionAndAnswers(interview, curQuestion),
+                interview.getId(), "lock:interview:proceed:guest", UUID.randomUUID().toString());
+
+        // then
+        String proceedStateKey = InterviewProceedFacadeService.createInterviewProceedStateKey(interview.getId(),
+                curQuestion.getId());
+        assertAll(
+                () -> assertThat(redisService.get(proceedStateKey, String.class))
+                        .contains(InterviewProceedState.COMPLETED.name()),
+                () -> assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isPresent(),
+                () -> verify(redissonClient, never()).getLock(startsWith("lock:token:"))
+        );
+    }
+
     private InterviewProceedState proceed(Member member, Question curQuestion) {
         Interview interview = curQuestion.getInterview();
         asyncService.proceedInterviewByBedrockFlowAsync(member.getId(),
@@ -197,11 +250,13 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         return member;
     }
 
-    // 최대 3문항 면접에서 앞의 질문 answeredQuestionCount개에 이미 답했고, 그다음 질문이 현재 질문인 상태를 만든다.
+    // 최대 3문항 면접에서 앞의 질문 answeredQuestionCount개에 이미 답했고, 그다음 질문이 현재 질문인 상태를 만든다. member가 null이면
+    // 비회원 면접이다.
     private Question saveCurrentQuestion(Member member, InterviewMode interviewMode, int answeredQuestionCount) {
         RootQuestion rootQuestion = rootQuestionRepository.save(RootQuestionFixtureBuilder.builder().build());
         Interview interview = interviewRepository.save(InterviewFixtureBuilder.builder()
                 .member(member)
+                .guestIp(member == null ? "1.2.3.4" : null)
                 .rootQuestion(rootQuestion)
                 .maxQuestionCount(MAX_QUESTION_COUNT)
                 .interviewMode(interviewMode)

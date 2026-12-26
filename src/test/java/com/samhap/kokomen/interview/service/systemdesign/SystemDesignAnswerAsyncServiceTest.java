@@ -20,6 +20,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignDiagramFixture;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewTestSupport;
@@ -100,6 +101,8 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
     private MemberRepository memberRepository;
     @Autowired
     private TokenRepository tokenRepository;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     private SystemDesignAnswerAsyncService asyncService;
     private Logger failureCounterLogger;
@@ -311,6 +314,33 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
                 () -> assertThat(readTokenCount(member)).isEqualTo(5),
                 // 해제가 실제로 실패해 키가 남아 있다. 남은 키는 TTL이 지나면 사라진다.
                 () -> assertThat(redisService.get(lockKeyOf(member), String.class)).contains(lockValue)
+        );
+    }
+
+    // 저장 트랜잭션(답변·다음 질문·차감)이 커밋된 뒤 토큰 락 해제만 실패한 경우다. 결과와 차감은 이미 함께 커밋됐으므로 실패가 아니다.
+    // 실패로 적으면 그 질문의 연속 실패 횟수가 거짓으로 오른다.
+    @Test
+    void 차감_뒤_락_해제가_실패해도_실패_횟수가_오르지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        given(systemDesignAnswerBedrockClient.evaluateAnswer(draft.answerCommand()))
+                .willReturn(new SystemDesignAnswerEvaluation(A, "단축 키 충돌 처리가 분명해요.", "다듬은 3번 질문이에요."));
+        String lockValue = proceedLock.acquire(member.getId());
+        raceTestSupport.failLockReleaseOnce(CodeReviewRaceTestSupport.tokenLockKey(member.getId()));
+
+        // when
+        asyncService.submit(draft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(stateStore.find(interviewIdOf(systemDesignInterview), 2))
+                        .contains(InterviewProceedState.COMPLETED),
+                () -> assertThat(readAnswer(systemDesignInterview, 2).getAnswerRank()).isEqualTo(A),
+                () -> assertThat(readTokenCount(member)).isEqualTo(5),
+                () -> assertThat(readFailCount(interviewIdOf(systemDesignInterview), 2)).isNull(),
+                () -> assertThat(redisService.get(lockKeyOf(member), String.class)).isEmpty()
         );
     }
 

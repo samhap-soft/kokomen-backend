@@ -23,6 +23,7 @@ import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenPurchaseFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
@@ -62,18 +63,19 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
 /**
- * 답변 토큰 차감(REQUIRES_NEW)은 호출 즉시 따로 커밋되어 진행 트랜잭션이 롤백돼도 돌아오지 않는다.
- * 그래서 응답 해석이나 저장이 실패한 진행에는 토큰이 그대로 남아 있어야 한다.
+ * 답변 토큰 차감은 진행 결과 저장과 같은 트랜잭션이다. 그래서 응답 해석이나 저장, 커밋이 실패한 진행에는 토큰이 그대로 남아 있어야 한다.
+ * 저장 메서드는 트랜잭션보다 먼저 이 회원의 토큰 락을 잡는다.
  */
 class InterviewProceedServiceTest extends BaseTest {
 
     private static final int INITIAL_FREE_TOKEN_COUNT = 20;
     private static final int TOTAL_FEEDBACK_MAX_LENGTH = 2_000;
-    // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
+    // 회원 단위 토큰 락(@DistributedLock(prefix = "token"))의 Redisson 락 이름. 저장 메서드와 토큰 구매·환불이 같은 락을 잡는다.
     private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
     private static final Duration CONCURRENT_TASK_TIMEOUT = Duration.ofSeconds(10);
     private static final String CHANGED_NICKNAME = "바꾼 닉네임";
     private static final String MEMBER_TABLE = "member";
+    private static final String INTERVIEW_TABLE = "interview";
 
     @Autowired
     private InterviewProceedService interviewProceedService;
@@ -97,6 +99,8 @@ class InterviewProceedServiceTest extends BaseTest {
     private MemberService memberService;
     @Autowired
     private CodeReviewRaceTestSupport raceTestSupport;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
 
     @Test
     void 면접을_이어가면_다음_질문과_답변을_저장하고_답변_토큰_1개를_차감한다() {
@@ -187,9 +191,10 @@ class InterviewProceedServiceTest extends BaseTest {
     }
 
     /**
-     * 토큰 구매는 토큰 락을 쥔 채 결제 승인을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다.
-     * 마지막 답변이 회원 점수 UPDATE로 회원 행 X 락을 쥔 채 차감용 토큰 락을 기다리면 두 쪽이 서로를 기다린다.
-     * DB는 Redis 락 대기를 모르므로 이 순환은 토큰 락 대기 시간(3초)이 지나야 풀리고, 그때 답변이 실패해 면접이 끝나지 않는다.
+     * 토큰 구매는 토큰 락을 쥔 채 결제 승인을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다. 저장은 트랜잭션을
+     * 시작하기 전에 토큰 락을 잡으므로, 구매가 락을 쥔 동안 DB 잠금을 하나도 쥐지 않고 기다린다(면접 행도 아직 잠그지 않았다). 그래서 구매가
+     * 회원 행을 기다릴 일이 없고, 구매가 커밋해 락을 풀면 저장이 이어받는다. 저장이 행 잠금을 쥔 채 토큰 락을 기다리면 DB가 모르는 순환이
+     * 생겨 토큰 락 대기 시간(3초)이 지나야 풀리고, 그때 답변이 실패해 면접이 끝나지 않는다.
      */
     @Test
     void 토큰_구매_승인_중에_마지막_답변을_차감해도_면접을_끝낸다() throws InterruptedException {
@@ -216,9 +221,11 @@ class InterviewProceedServiceTest extends BaseTest {
             Future<InterviewProceedResult> proceed = executorService.submit(
                     () -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
                             questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId()));
-            // 차감이 토큰 락을 요청한 뒤에 결제 승인을 끝내, 차감 전에 실행된 쓰기가 구매의 INSERT보다 먼저 락을 잡게 한다.
+            // 저장이 토큰 락을 요청한 뒤에 그때 쥔 면접 행 잠금을 세고 결제 승인을 끝낸다.
             verify(redissonClient, timeout(CONCURRENT_TASK_TIMEOUT.toMillis()))
                     .getLock(TOKEN_LOCK_KEY_PREFIX + member.getId());
+            long interviewLocksWhileWaiting = performanceSchemaProbe.countLocks(INTERVIEW_TABLE,
+                    String.valueOf(interview.getId()));
             confirmReleased.countDown();
 
             // then
@@ -226,6 +233,7 @@ class InterviewProceedServiceTest extends BaseTest {
             assertThat(proceed).succeedsWithin(CONCURRENT_TASK_TIMEOUT)
                     .extracting(InterviewProceedResult::isInProgress)
                     .isEqualTo(false);
+            assertThat(interviewLocksWhileWaiting).isZero();
         } finally {
             // 단언이 중간에 실패해도 멈춰 둔 결제 승인을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
             confirmReleased.countDown();
@@ -273,6 +281,130 @@ class InterviewProceedServiceTest extends BaseTest {
         );
     }
 
+    // 차감과 진행 결과 저장은 한 커밋이다. 차감한 뒤 저장의 커밋이 실패하면(연결 끊김, 장애 조치 등) 진행 결과도 차감도 남지 않는다.
+    @Test
+    void 진행_저장이_차감_뒤_커밋에_실패하면_답변과_토큰이_그대로다() {
+        // given
+        Member member = saveMemberWithTokens(INITIAL_FREE_TOKEN_COUNT);
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, 1);
+        QuestionAndAnswers questionAndAnswers = createQuestionAndAnswers(interview, curQuestion);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildProceed(), interview.getId()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(readFreeTokenCount(member)).isEqualTo(INITIAL_FREE_TOKEN_COUNT),
+                () -> assertThat(questionRepository.countByInterview(interview)).isEqualTo(2),
+                () -> assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isEmpty()
+        );
+    }
+
+    @Test
+    void 마지막_답변_저장이_차감_뒤_커밋에_실패하면_면접이_끝나지_않고_토큰과_점수가_그대로다() {
+        // given
+        Member member = saveMemberWithTokens(INITIAL_FREE_TOKEN_COUNT);
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, interview.getMaxQuestionCount() - 1);
+        QuestionAndAnswers questionAndAnswers = createQuestionAndAnswers(interview, curQuestion);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(readInterview(interview).getInterviewState()).isEqualTo(InterviewState.IN_PROGRESS),
+                () -> assertThat(readFreeTokenCount(member)).isEqualTo(INITIAL_FREE_TOKEN_COUNT),
+                () -> assertThat(readMemberScore(member)).isZero(),
+                () -> assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isEmpty()
+        );
+    }
+
+    // 커밋에 실패한 단계를 다시 저장하면(워커가 LLM_FAILED를 남기고 사용자가 다시 낸 경우) 그 단계의 토큰은 한 번만 빠진다.
+    @Test
+    void 커밋에_실패한_단계를_다시_저장하면_토큰을_한_번만_차감한다() {
+        // given
+        Member member = saveMemberWithTokens(INITIAL_FREE_TOKEN_COUNT);
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, 1);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        QuestionAndAnswers firstSubmission = createQuestionAndAnswers(interview, curQuestion);
+        assertThatThrownBy(() -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                firstSubmission, BedrockResponseFixtureBuilder.builder().buildProceed(), interview.getId()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+
+        // when
+        QuestionAndAnswers secondSubmission = createQuestionAndAnswers(interview, curQuestion);
+        interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(), secondSubmission,
+                BedrockResponseFixtureBuilder.builder().buildProceed(), interview.getId());
+
+        // then
+        assertAll(
+                () -> assertThat(questionRepository.countByInterview(interview)).isEqualTo(3),
+                () -> assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isPresent(),
+                () -> assertThat(readFreeTokenCount(member)).isEqualTo(INITIAL_FREE_TOKEN_COUNT - 1)
+        );
+    }
+
+    // 잠금 순서는 결과 행(면접 행 UPDATE 포함) → 회원 행(점수 UPDATE) → 토큰 행이다. 차감 직전에 세워 보면 면접 행과 회원 행은 이미 쓰기
+    // 잠금이 걸려 있어야 한다. 결과를 flush하지 않으면 JPQL 점수 UPDATE는 회원 테이블의 대기 변경만 내보내 면접 행 UPDATE가 커밋 때(토큰
+    // 뒤)로 밀리고, 점수를 차감 뒤에 더하면 회원 행이 토큰 뒤로 간다.
+    @Test
+    void 마지막_답변_저장은_차감_직전에_면접_행과_회원_행을_이미_잠갔다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(INITIAL_FREE_TOKEN_COUNT);
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, interview.getMaxQuestionCount() - 1);
+        QuestionAndAnswers questionAndAnswers = createQuestionAndAnswers(interview, curQuestion);
+
+        // when
+        List<Long> lockCounts = raceTestSupport.countRowLocksAtTokenCharge(member.getId(),
+                () -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                        questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId()),
+                INTERVIEW_TABLE, String.valueOf(interview.getId()), MEMBER_TABLE, String.valueOf(member.getId()));
+
+        // then
+        assertThat(lockCounts).allSatisfy(lockCount -> assertThat(lockCount).isPositive());
+    }
+
+    /**
+     * 웹훅·결제 복구의 토큰 지급은 토큰 락 없이 token_purchase INSERT(FK 검사로 회원 행 S 락) → 유료 토큰 UPDATE 순서로 잠근다. 마지막 답변
+     * 저장도 회원 행 → 토큰 행 순서로 잠가야(점수 UPDATE를 차감 앞에) 두 트랜잭션이 엇갈리지 않는다. 지급이 회원 행 S 락을 쥔 동안 저장이 그
+     * 행을 기다리게 한 뒤 지급을 끝낸다. 무료 토큰을 0으로 두어 차감이 유료 토큰 행을 잠그게 한다.
+     */
+    @Test
+    void 웹훅_지급이_회원_행_S_락을_쥔_동안_마지막_답변을_저장해도_교착이_없다() throws Exception {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase usablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.USABLE).build());
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, interview.getMaxQuestionCount() - 1);
+        QuestionAndAnswers questionAndAnswers = createQuestionAndAnswers(interview, curQuestion);
+
+        // when
+        long grantedPurchaseId = raceTestSupport.runWhileWebhookGrantHoldsMemberRow(member.getId(), 1,
+                () -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                        questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId()));
+
+        // then
+        assertAll(
+                () -> assertThat(readInterview(interview).getInterviewState()).isEqualTo(InterviewState.FINISHED),
+                () -> assertThat(readPaidTokenCount(member)).isOne(),
+                () -> assertThat(tokenPurchaseRepository.findById(usablePurchase.getId()).orElseThrow()
+                        .getRemainingCount()).isZero(),
+                () -> assertThat(tokenPurchaseRepository.findById(grantedPurchaseId).orElseThrow()
+                        .getRemainingCount()).isOne()
+        );
+    }
+
     @Test
     void 다음_질문을_해석하지_못하면_답변_토큰을_차감하지_않는다() {
         // given
@@ -316,8 +448,8 @@ class InterviewProceedServiceTest extends BaseTest {
     }
 
     /**
-     * 면접 평가는 엔티티 변경으로 기록되어 UPDATE가 커밋 때로 미뤄진다. 차감이 그보다 먼저 커밋되면
-     * 저장에 실패한 진행에도 과금된다. 종합 피드백 컬럼(VARCHAR 2000)을 넘겨 그 UPDATE를 실패시킨다.
+     * 면접 평가는 엔티티 변경으로 기록되어 UPDATE가 커밋 때로 미뤄진다. 차감과 저장은 한 트랜잭션이라 그 UPDATE가 실패하면 차감도
+     * 함께 롤백된다. 종합 피드백 컬럼(VARCHAR 2000)을 넘겨 그 UPDATE를 실패시킨다.
      */
     @Test
     void 면접_평가를_저장하지_못하면_답변_토큰을_차감하지_않는다() {
@@ -374,7 +506,7 @@ class InterviewProceedServiceTest extends BaseTest {
         assertThat(answerRepository.findByQuestionId(curQuestion.getId())).isEmpty();
     }
 
-    // 비회원은 차감할 토큰도 점수를 더할 회원도 없다. 회원 전용 단계를 건너뛰고 진행 결과는 그대로 저장되는지 고정한다.
+    // 비회원은 차감할 토큰도 점수를 더할 회원도 없다. 비회원 경로는 토큰 락과 차감 없이 진행 결과를 저장한다.
     @Test
     void 비회원_면접을_이어가면_다음_질문과_답변을_저장한다() {
         // given
@@ -382,8 +514,8 @@ class InterviewProceedServiceTest extends BaseTest {
         Question curQuestion = saveCurrentQuestion(interview, 1);
 
         // when
-        InterviewProceedResult result = interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(
-                null, createQuestionAndAnswers(interview, curQuestion),
+        InterviewProceedResult result = interviewProceedService.proceedOrEndGuestInterviewByBedrockFlowAsync(
+                createQuestionAndAnswers(interview, curQuestion),
                 BedrockResponseFixtureBuilder.builder().buildProceed(), interview.getId());
 
         // then
@@ -399,8 +531,8 @@ class InterviewProceedServiceTest extends BaseTest {
         Question curQuestion = saveCurrentQuestion(interview, interview.getMaxQuestionCount() - 1);
 
         // when
-        InterviewProceedResult result = interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(
-                null, createQuestionAndAnswers(interview, curQuestion),
+        InterviewProceedResult result = interviewProceedService.proceedOrEndGuestInterviewByBedrockFlowAsync(
+                createQuestionAndAnswers(interview, curQuestion),
                 BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId());
 
         // then

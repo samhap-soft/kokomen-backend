@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.service.systemdesign;
 import static com.samhap.kokomen.interview.domain.systemdesign.SystemDesignErrorMessage.QUESTION_NOT_FOUND;
 
 import com.samhap.kokomen.answer.domain.AnswerRank;
+import com.samhap.kokomen.global.annotation.DistributedLock;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignAnswer;
@@ -52,7 +53,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 설계 답변의 검사·준비·저장과 채점 결과 조회. LLM 호출은 준비와 저장 사이(트랜잭션 밖)에서 워커가 한다.
- * 토큰은 답변 저장에 성공한 뒤에만 1개 차감한다. 실패한 제출에는 차감이 없으므로 돌려줄 토큰도 없다.
+ * 토큰은 답변 저장과 같은 트랜잭션에서 1개 차감한다. 저장 메서드는 트랜잭션보다 먼저 이 회원의 토큰 락을 잡고 커밋 뒤에 푼다. 실패한
+ * 제출에는 차감이 없으므로 돌려줄 토큰도 없다.
  */
 @RequiredArgsConstructor
 @Service
@@ -135,9 +137,10 @@ public class SystemDesignAnswerService {
 
     /**
      * 1~5번째 답변을 저장하고 토큰 1개를 차감한다. 준비한 뒤 LLM을 부르는 동안 상태가 바뀌었을 수 있어 답할 수 있는지 다시 본다.
-     * 답변 → 다음 질문(LLM 문장, 없으면 기준 질문) → 단계·현재 다이어그램 → flush → 차감 순서라, 어디서 실패하든 모두 롤백되고
-     * 토큰은 그대로다.
+     * 답변 → 다음 질문(LLM 문장, 없으면 기준 질문) → 단계·현재 다이어그램 → flush → 차감 순서이고 모두 한 트랜잭션이라, 어디서
+     * 실패하든(커밋 실패 포함) 모두 롤백되고 토큰은 그대로다.
      */
+    @DistributedLock(prefix = TokenFacadeService.TOKEN_LOCK_PREFIX, key = "#draft.memberId()")
     @Transactional
     public void saveAnswer(SystemDesignAnswerDraft draft, SystemDesignAnswerEvaluation evaluation) {
         if (draft.isLast()) {
@@ -158,6 +161,7 @@ public class SystemDesignAnswerService {
         questionRepository.save(new SystemDesignQuestion(systemDesignInterview, nextBaseQuestion,
                 nextQuestionContent));
         systemDesignInterview.recordAnswer(draft.diagram(), SystemDesignStage.ofQuestionOrder(nextQuestionOrder));
+        entityManager.flush();
         chargeAnswerToken(draft.memberId());
     }
 
@@ -169,9 +173,10 @@ public class SystemDesignAnswerService {
 
     /**
      * 마지막 답변을 저장하고 면접을 끝낸 뒤 토큰 1개를 차감한다. 평가 포인트 판정, 리포트 점수, 종합 피드백, 등급 점수 합을 같은
-     * 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 회원 점수는 차감 뒤에 점수만 바꾸는 UPDATE로 더하고(회원
-     * 엔티티를 읽지 않는다), 그 뒤에는 아무것도 하지 않는다.
+     * 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 저장을 flush한 뒤 회원 점수를 점수만 바꾸는 UPDATE로 더하고
+     * (회원 엔티티를 읽지 않는다) 마지막에 차감한다. 잠금 순서는 chargeAnswerToken에 적었다.
      */
+    @DistributedLock(prefix = TokenFacadeService.TOKEN_LOCK_PREFIX, key = "#draft.memberId()")
     @Transactional
     public void saveLastAnswer(SystemDesignAnswerDraft draft, SystemDesignEndEvaluation evaluation) {
         if (!draft.isLast()) {
@@ -193,9 +198,9 @@ public class SystemDesignAnswerService {
                 .mapToInt(AnswerRank::getScore)
                 .sum();
         systemDesignInterview.getInterview().evaluate(evaluation.totalFeedback(), totalScore);
-        chargeAnswerToken(draft.memberId());
-        // 점수 UPDATE는 부르는 즉시 회원 행 쓰기 잠금을 잡으므로 차감 뒤에 더한다. 이유는 chargeAnswerToken에 적었다.
+        entityManager.flush();
         memberService.addScore(draft.memberId(), totalScore);
+        chargeAnswerToken(draft.memberId());
     }
 
     // 문제의 평가 포인트 순서로 판정을 저장하고 충족한 수를 돌려준다. 판정이 빠진 포인트가 있으면 아무것도 저장하지 않고 실패한다.
@@ -220,17 +225,14 @@ public class SystemDesignAnswerService {
     }
 
     /**
-     * useTokens는 REQUIRES_NEW라 호출하는 즉시 따로 커밋되어, 이후 이 트랜잭션이 롤백돼도 돌아오지 않는다. 그래서 저장을 모두
-     * flush로 먼저 실행해 저장에 실패한 답변에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 답변도 함께 롤백된다.
+     * 답변 저장과 같은 트랜잭션에서 차감한다. 저장 메서드가 트랜잭션보다 먼저 토큰 락을 잡았으므로 여기서는 락을 기다리지 않는다. 저장이나
+     * 커밋이 실패한 답변에는 과금되지 않고, 토큰이 모자라 차감이 실패하면 저장한 답변도 함께 롤백된다.
      *
-     * <p>차감 전에 회원 행을 쓰면 안 된다. 쓴 행의 락은 커밋 때까지 남는데, 차감은 그동안 토큰 락을 기다린다. 토큰 구매는 토큰 락을 쥔 채
-     * token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰 락을 기다리면 두 쪽이 서로를 기다리다 토큰
-     * 락 대기 시간이 지나 차감이 실패한다. 회원 점수 UPDATE는 부르는 즉시 그 락을 잡으므로 차감 뒤에 더한다(InterviewProceedService와
-     * 같은 순서).
+     * <p>잠금 순서는 답변·면접 행(flush) → 회원 행(마지막 답변의 점수 UPDATE) → 토큰 행 → 구매 건이다(InterviewProceedService와 같다). 토큰
+     * 락 없이 도는 웹훅·결제 복구 지급도 회원 행(S) → 토큰 행 순서라 InnoDB 잠금이 엇갈리지 않는다. 점수를 차감 뒤로 옮기면 지급과 교착한다.
      */
     private void chargeAnswerToken(Long memberId) {
-        entityManager.flush();
-        tokenFacadeService.useTokens(memberId, InterviewMode.ANSWER_TOKEN_COST);
+        tokenFacadeService.useTokensInCurrentTransaction(memberId, InterviewMode.ANSWER_TOKEN_COST);
     }
 
     private DesignDialogue readDesignDialogue(SystemDesignInterview systemDesignInterview) {

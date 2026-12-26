@@ -29,6 +29,7 @@ import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport.Pa
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
+import com.samhap.kokomen.global.fixture.token.TokenPurchaseFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.InterviewState;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewAnswer;
@@ -57,8 +58,11 @@ import com.samhap.kokomen.payment.domain.PaymentType;
 import com.samhap.kokomen.payment.domain.TosspaymentsStatus;
 import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
 import com.samhap.kokomen.product.domain.TokenProduct;
+import com.samhap.kokomen.token.domain.TokenPurchase;
+import com.samhap.kokomen.token.domain.TokenPurchaseState;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.dto.TokenPurchaseRequest;
+import com.samhap.kokomen.token.repository.TokenPurchaseRepository;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import java.time.LocalDateTime;
@@ -72,6 +76,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class CodeReviewAnswerServiceTest extends BaseTest {
 
@@ -79,9 +84,11 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     private static final String NEXT_QUESTION = "쿠폰을 적용하는 부분에서는 이 요청을 보낸 회원을 어떻게 확인하나요?";
     private static final String TOTAL_FEEDBACK = "트랜잭션과 쿠폰 검증을 짚었고 꼬리질문에도 근거를 들어 답했어요.";
     private static final String CHANGED_NICKNAME = "바꾼 닉네임";
-    // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
+    // 회원 단위 토큰 락(@DistributedLock(prefix = "token"))의 Redisson 락 이름. 저장 메서드와 토큰 구매·환불이 같은 락을 잡는다.
     private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
     private static final String MEMBER_TABLE = "member";
+    private static final String CODE_REVIEW_INTERVIEW_TABLE = "code_review_interview";
+    private static final String INTERVIEW_TABLE = "interview";
     // MySQL이 정규화한 SQL(DIGEST_TEXT)은 예약어인 member 테이블 이름을 따옴표 없이 대문자 MEMBER로 적는다.
     // 엔티티 변경으로 나가는 회원 UPDATE는 모든 컬럼을 이름 순서로 쓰므로 nickname이 SET의 첫 컬럼이다.
     private static final String MEMBER_ALL_COLUMN_UPDATE_DIGEST = "UPDATE MEMBER SET `nickname`%";
@@ -118,6 +125,10 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     private AuthService authService;
     @Autowired
     private MySqlPerformanceSchemaProbe performanceSchemaProbe;
+    @Autowired
+    private TokenPurchaseRepository tokenPurchaseRepository;
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @BeforeEach
     void setUp() {
@@ -336,15 +347,17 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     }
 
     /**
-     * 토큰 구매는 토큰 락을 쥔 채 결제 승인을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다. 마지막 답변이 회원
-     * 점수 UPDATE로 회원 행 X 락을 쥔 채 차감용 토큰 락을 기다리면 두 쪽이 서로를 기다린다. DB는 Redis 락 대기를 모르므로 이 순환은 토큰 락
-     * 대기 시간(3초)이 지나야 풀리고, 그때 답변이 실패해 면접이 끝나지 않는다(SystemDesignAnswerServiceTest와 같은 순서 가드).
+     * 토큰 구매는 토큰 락을 쥔 채 결제 승인(HTTP)을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다. 저장은
+     * 트랜잭션을 시작하기 전에 토큰 락을 잡으므로, 구매가 락을 쥔 동안 DB 잠금을 하나도 쥐지 않고 기다린다(면접 행도 아직 잠그지 않았다).
+     * 그래서 구매가 회원 행을 기다릴 일이 없고, 구매가 커밋해 락을 풀면 저장이 이어받는다. 락 대기(3초) 안에 이어받았는지 보려고 저장의
+     * 결과도 함께 본다(넘기면 400 "현재 다른 요청을 처리 중입니다.").
      */
     @Test
-    void 토큰_구매_승인_중에_마지막_답변을_차감해도_면접을_끝낸다() throws InterruptedException {
+    void 토큰_구매가_락을_쥔_동안_마지막_답변_저장은_DB_잠금_없이_기다린다() throws InterruptedException {
         // given
         Member member = saveMember(1);
-        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        CodeReviewInterview codeReviewInterview = interviewTestSupport.saveEvaluatedReview(member, 2);
+        Long interviewId = codeReviewInterview.getInterview().getId();
         AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
         CountDownLatch confirmStarted = new CountDownLatch(1);
         CountDownLatch confirmReleased = new CountDownLatch(1);
@@ -364,14 +377,17 @@ class CodeReviewAnswerServiceTest extends BaseTest {
             // when
             Future<?> lastAnswer = executorService.submit(() -> answerService.saveLastAnswer(draft,
                     new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)));
-            // 차감이 토큰 락을 요청한 뒤에 결제 승인을 끝내, 차감 전에 실행된 쓰기가 구매의 INSERT보다 먼저 락을 잡게 한다.
+            // 저장이 토큰 락을 요청한 뒤에 그때 쥔 면접 행 잠금을 세고 결제 승인을 끝낸다.
             verify(redissonClient, timeout(CodeReviewRaceTestSupport.TIMEOUT.toMillis()))
                     .getLock(TOKEN_LOCK_KEY_PREFIX + member.getId());
+            long interviewRowLocksWhileWaiting = performanceSchemaProbe.countLocks(CODE_REVIEW_INTERVIEW_TABLE,
+                    String.valueOf(codeReviewInterview.getId()));
             confirmReleased.countDown();
 
             // then
             assertThat(purchase).succeedsWithin(CodeReviewRaceTestSupport.TIMEOUT);
             assertThat(lastAnswer).succeedsWithin(CodeReviewRaceTestSupport.TIMEOUT);
+            assertThat(interviewRowLocksWhileWaiting).isZero();
         } finally {
             // 단언이 중간에 실패해도 멈춰 둔 결제 승인을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
             confirmReleased.countDown();
@@ -386,6 +402,212 @@ class CodeReviewAnswerServiceTest extends BaseTest {
                         .isEqualTo(InterviewState.FINISHED),
                 () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30),
                 () -> assertThat(readTokenCount(member)).isEqualTo(TokenProduct.TOKEN_10.getTokenCount())
+        );
+    }
+
+    // 차감과 답변 저장은 한 커밋이다. 차감한 뒤 저장의 커밋이 실패하면(연결 끊김, 장애 조치 등) 답변도 차감도 남지 않는다.
+    @Test
+    void 답변_저장이_차감_뒤_커밋에_실패하면_답변과_토큰이_그대로다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveAnswer(draft,
+                new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION)))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(questions).hasSize(1),
+                () -> assertThat(answerRepository.findByQuestion(questions.get(0))).isEmpty(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(2)
+        );
+    }
+
+    @Test
+    void 마지막_답변_저장이_차감_뒤_커밋에_실패하면_면접이_끝나지_않고_토큰과_점수가_그대로다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveLastAnswer(draft,
+                new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isTrue(),
+                () -> assertThat(reload(interviewId).getReportScore()).isNull(),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isZero(),
+                () -> assertThat(readTokenCount(member)).isOne()
+        );
+    }
+
+    // 커밋에 실패한 답변을 다시 내 저장하면(워커가 LLM_FAILED를 남기고 사용자가 다시 낸 경우) 그 단계의 토큰은 한 번만 빠진다.
+    @Test
+    void 커밋에_실패한_단계를_다시_저장하면_토큰을_한_번만_차감한다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        AnswerDraft failedDraft = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+        assertThatThrownBy(() -> answerService.saveAnswer(failedDraft,
+                new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION)))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        stateTestSupport.markFailed(interviewId, 1, failedDraft.attemptId());
+
+        // when
+        AnswerDraft retriedDraft = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+        answerService.saveAnswer(retriedDraft, new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION));
+
+        // then
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(questions).hasSize(2),
+                () -> assertThat(answerRepository.findByQuestion(questions.get(0))).isPresent(),
+                () -> assertThat(readTokenCount(member)).isOne()
+        );
+    }
+
+    // 차감이 저장과 함께 롤백되면 손대지 않은 유료 구매는 그대로 환불할 수 있다. 차감만 따로 커밋되면 결과 없이 그 구매를 쓴 것이 되어
+    // REFUNDABLE이 아니게 되고 환불도 못 한다.
+    @Test
+    void 롤백된_저장_뒤에도_그_구매는_환불할_수_있는_상태다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase refundablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.REFUNDABLE).build());
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when
+        assertThatThrownBy(() -> answerService.saveLastAnswer(draft,
+                new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+
+        // then
+        assertAll(
+                () -> assertThat(tokenPurchaseRepository.findById(refundablePurchase.getId()).orElseThrow()
+                        .isRefundable()).isTrue(),
+                () -> assertThat(tokenRepository.findByMemberIdAndType(member.getId(), TokenType.PAID).orElseThrow()
+                        .getTokenCount()).isOne()
+        );
+    }
+
+    // 차감과 저장이 한 커밋이므로 저장이 커밋될 때까지 이 회원의 토큰 락을 쥐고 있어야 한다. 커밋 전에 풀면 다음 락 보유자(구매·환불·다른
+    // 차감)가 커밋 전의 잔액과 구매 건을 읽는다.
+    @Test
+    void 저장이_커밋될_때까지_토큰_락을_쥐고_있다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        Pause pause = raceTestSupport.pauseBeforeCommitAfterTokenCharge(member.getId());
+        ExecutorService saver = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> saving = saver.submit(() -> answerService.saveLastAnswer(draft,
+                    new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)));
+            assertThat(pause.awaitPaused()).isTrue();
+
+            // when
+            long tokenLocksBeforeCommit = redissonClient.getKeys()
+                    .countExists(CodeReviewRaceTestSupport.tokenLockKey(member.getId()));
+            pause.release();
+
+            // then
+            assertThat(saving).succeedsWithin(CodeReviewRaceTestSupport.TIMEOUT);
+            assertThat(tokenLocksBeforeCommit).isOne();
+        } finally {
+            pause.release();
+            saver.shutdown();
+            if (!saver.awaitTermination(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+                saver.shutdownNow();
+            }
+        }
+    }
+
+    // 잠금 순서는 code_review_interview 행 → 결과 행(면접 행 UPDATE 포함) → 회원 행(점수 UPDATE) → 토큰 행이다. 차감 직전에 세워 보면 면접
+    // 행과 회원 행은 이미 쓰기 잠금이 걸려 있어야 한다. 결과를 flush하지 않으면 JPQL 점수 UPDATE는 회원 테이블의 대기 변경만 내보내 면접 행
+    // UPDATE가 커밋 때(토큰 뒤)로 밀리고, 점수를 차감 뒤에 더하면 회원 행이 토큰 뒤로 간다.
+    @Test
+    void 마지막_답변_저장은_차감_직전에_면접_행과_회원_행을_이미_잠갔다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when
+        List<Long> lockCounts = raceTestSupport.countRowLocksAtTokenCharge(member.getId(),
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
+                INTERVIEW_TABLE, String.valueOf(interviewId), MEMBER_TABLE, String.valueOf(member.getId()));
+
+        // then
+        assertThat(lockCounts).allSatisfy(lockCount -> assertThat(lockCount).isPositive());
+    }
+
+    /**
+     * 웹훅·결제 복구의 토큰 지급은 토큰 락 없이 token_purchase INSERT(FK 검사로 회원 행 S 락) → 유료 토큰 UPDATE 순서로 잠근다. 마지막 답변
+     * 저장도 면접 행 → 회원 행 → 토큰 행 순서로 잠가야(점수 UPDATE를 차감 앞에) 두 트랜잭션이 엇갈리지 않는다. 지급이 회원 행 S 락을 쥔 동안
+     * 저장이 그 행을 기다리게 한 뒤 지급을 끝낸다. 무료 토큰을 0으로 두어 차감이 유료 토큰 행을 잠그게 한다.
+     */
+    @Test
+    void 웹훅_지급이_회원_행_S_락을_쥔_동안_마지막_답변을_저장해도_교착이_없다() throws Exception {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase usablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.USABLE).build());
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when
+        long grantedPurchaseId = raceTestSupport.runWhileWebhookGrantHoldsMemberRow(member.getId(), 1,
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)));
+
+        // then
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().isInProgress()).isFalse(),
+                () -> assertThat(tokenRepository.findByMemberIdAndType(member.getId(), TokenType.PAID).orElseThrow()
+                        .getTokenCount()).isOne(),
+                () -> assertThat(tokenPurchaseRepository.findById(usablePurchase.getId()).orElseThrow()
+                        .getRemainingCount()).isZero(),
+                () -> assertThat(tokenPurchaseRepository.findById(grantedPurchaseId).orElseThrow()
+                        .getRemainingCount()).isOne()
+        );
+    }
+
+    // 저장 메서드를 바깥 트랜잭션 안에서 부르면 메서드가 끝날 때 토큰 락이 풀리고, 바깥 트랜잭션은 그 뒤에 커밋한다. 커밋 직전에 락을 쥐고
+    // 있는지 다시 보므로 이 커밋은 실패하고 답변과 차감이 함께 롤백된다.
+    @Test
+    void 바깥_트랜잭션_안에서_저장을_부르면_커밋_때_실패하고_결과와_토큰이_그대로다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 0).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 1, ANSWER);
+
+        // when & then
+        assertThatThrownBy(() -> transactionTemplate.executeWithoutResult(status -> answerService.saveAnswer(draft,
+                new CodeReviewAnswerEvaluation(B, "피드백", NEXT_QUESTION))))
+                .isInstanceOf(IllegalStateException.class);
+        List<CodeReviewQuestion> questions =
+                questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(reload(interviewId));
+        assertAll(
+                () -> assertThat(questions).hasSize(1),
+                () -> assertThat(answerRepository.findByQuestion(questions.get(0))).isEmpty(),
+                () -> assertThat(readTokenCount(member)).isEqualTo(2)
         );
     }
 

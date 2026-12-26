@@ -25,6 +25,7 @@ import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewEvaluationFixture;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
@@ -96,6 +97,8 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     private TokenRepository tokenRepository;
     @Autowired
     private RedisService redisService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     private CodeReviewEvaluationAsyncService asyncService;
     private Logger workerLogger;
@@ -135,6 +138,31 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
                 () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
                 () -> assertThat(stateStore.findState(interviewId, CodeReviewProceedStateStore.REVIEW_STEP))
                         .isEqualTo(CodeReviewEvaluationState.EVALUATING),
+                () -> assertThat(readStateValue(interviewId)).isEqualTo("COMPLETED"),
+                () -> assertThat(failCountExists(interviewId)).isFalse(),
+                () -> assertThat(lockHeld(member)).isFalse(),
+                () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    // 저장 트랜잭션(평가·첫 질문·차감)이 커밋된 뒤 토큰 락 해제만 실패한 경우다. 결과와 차감은 이미 함께 커밋됐으므로 실패가 아니다.
+    // 실패로 적으면 그 단계의 연속 실패 횟수가 거짓으로 오른다.
+    @Test
+    void 차감_뒤_락_해제가_실패해도_실패_횟수가_오르지_않는다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        String lockValue = proceedLock.acquire(member.getId());
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        given(codeReviewBedrockClient.evaluateReview(any())).willReturn(CodeReviewEvaluationFixture.review());
+        raceTestSupport.failLockReleaseOnce(CodeReviewRaceTestSupport.tokenLockKey(member.getId()));
+
+        // when
+        asyncService.submitReview(draft, lockValue);
+
+        // then
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
                 () -> assertThat(readStateValue(interviewId)).isEqualTo("COMPLETED"),
                 () -> assertThat(failCountExists(interviewId)).isFalse(),
                 () -> assertThat(lockHeld(member)).isFalse(),

@@ -81,8 +81,7 @@ public class InterviewProceedBedrockFlowAsyncService {
             BedrockConverseResponse llmResponse = interviewProceedBedrockClient.requestToBedrock(questionAndAnswers);
             log.info("Bedrock 응답 받음 interviewProceedStateKey={}", interviewProceedStateKey);
 
-            InterviewProceedResult result = interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(
-                    memberId, questionAndAnswers, llmResponse, interviewId);
+            InterviewProceedResult result = proceedOrEnd(memberId, questionAndAnswers, llmResponse, interviewId);
 
             if (result.isInProgress() && interviewProceedService.isVoiceMode(interviewId)) {
                 redisService.setValue(interviewProceedStateKey, InterviewProceedState.TTS_PENDING.name(),
@@ -112,6 +111,17 @@ public class InterviewProceedBedrockFlowAsyncService {
         }
     }
 
+    // 회원은 토큰 락을 잡고 같은 트랜잭션에서 차감하는 저장, 비회원은 락과 차감이 없는 저장이다.
+    private InterviewProceedResult proceedOrEnd(Long memberId, QuestionAndAnswers questionAndAnswers,
+                                                BedrockConverseResponse llmResponse, Long interviewId) {
+        if (memberId == null) {
+            return interviewProceedService.proceedOrEndGuestInterviewByBedrockFlowAsync(questionAndAnswers,
+                    llmResponse, interviewId);
+        }
+        return interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(memberId, questionAndAnswers,
+                llmResponse, interviewId);
+    }
+
     private void createNextQuestionTtsAndUploadToS3(Long memberId, String interviewProceedStateKey,
                                                     InterviewProceedResult result) {
         try {
@@ -129,7 +139,7 @@ public class InterviewProceedBedrockFlowAsyncService {
     }
 
     // 음성은 이미 올라갔으므로 차감이 실패해도 TTS_FAILED로 기록하지 않는다. 사용자는 음성을 정상으로 받고,
-    // 받지 못한 음성 토큰은 이 로그로 추적한다.
+    // 받지 못한 음성 토큰은 이 로그로 추적한다. 진행 저장이 커밋된 뒤 트랜잭션 밖에서 부르므로 따로 커밋하는 useTokens를 쓴다.
     private void chargeQuestionVoiceToken(Long memberId, String interviewProceedStateKey) {
         try {
             tokenFacadeService.useTokens(memberId, InterviewMode.VOICE.getQuestionVoiceTokenCost());

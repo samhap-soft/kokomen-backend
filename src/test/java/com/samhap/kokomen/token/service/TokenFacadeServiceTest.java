@@ -2,6 +2,8 @@ package com.samhap.kokomen.token.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -26,10 +28,13 @@ import com.samhap.kokomen.token.dto.TokenPurchaseResponses;
 import com.samhap.kokomen.token.repository.TokenPurchaseRepository;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.support.TransactionTemplate;
 
 class TokenFacadeServiceTest extends BaseTest {
 
@@ -41,6 +46,8 @@ class TokenFacadeServiceTest extends BaseTest {
     private MemberRepository memberRepository;
     @Autowired
     private TokenPurchaseRepository tokenPurchaseRepository;
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
     @Test
     void FREE_토큰이_있을_때_FREE_토큰을_사용한다() {
@@ -93,6 +100,37 @@ class TokenFacadeServiceTest extends BaseTest {
 
         assertThat(updatedFreeToken.getTokenCount()).isZero(); // 변화 없음
         assertThat(updatedPaidToken.getTokenCount()).isEqualTo(4);
+    }
+
+    // 결과 저장과 함께 차감하는 메서드는 저장 메서드가 트랜잭션보다 먼저 잡은 이 회원의 토큰 락 안에서만 부른다. 락 없이 부르면 커밋 전의
+    // 잔액을 다른 락 보유자(구매·환불·다른 차감)가 읽을 수 있으므로 차감하기 전에 그 호출이 실패한다(커밋 직전 확인까지 가지 않는다).
+    @Test
+    void 토큰_락_없이_트랜잭션_안_차감을_부르면_실패한다() {
+        // given
+        Member member = saveMemberWithFreeTokens(5);
+        AtomicReference<Throwable> thrownByCall = new AtomicReference<>();
+
+        // when
+        catchThrowable(() -> transactionTemplate.executeWithoutResult(status -> thrownByCall.set(
+                catchThrowable(() -> tokenFacadeService.useTokensInCurrentTransaction(member.getId(), 1)))));
+
+        // then
+        assertAll(
+                () -> assertThat(thrownByCall.get()).isInstanceOf(IllegalStateException.class),
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(5)
+        );
+    }
+
+    // 트랜잭션 안 차감은 부른 쪽 트랜잭션과 함께 커밋돼야 한다. 트랜잭션 없이 부르면 새로 열지 않고 실패한다.
+    @Test
+    void 트랜잭션_밖에서_부르면_IllegalTransactionStateException이다() {
+        // given
+        Member member = saveMemberWithFreeTokens(5);
+
+        // when & then
+        assertThatThrownBy(() -> tokenFacadeService.useTokensInCurrentTransaction(member.getId(), 1))
+                .isInstanceOf(IllegalTransactionStateException.class);
+        assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(5);
     }
 
     @Test
@@ -288,5 +326,18 @@ class TokenFacadeServiceTest extends BaseTest {
         assertThat(result.totalPageCount()).isEqualTo(2L); // REFUNDABLE 5개, 3개씩 → 2페이지
         assertThat(result.tokenPurchases()).hasSize(3); // 첫 번째 페이지는 3개
         assertThat(result.tokenPurchases()).allMatch(purchase -> purchase.state().equals("환불 가능")); // 모두 REFUNDABLE 상태
+    }
+
+    private Member saveMemberWithFreeTokens(int freeTokenCount) {
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(freeTokenCount).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(0).build());
+        return member;
+    }
+
+    private int readTokenCount(Member member, TokenType type) {
+        return tokenRepository.findByMemberIdAndType(member.getId(), type).orElseThrow().getTokenCount();
     }
 }

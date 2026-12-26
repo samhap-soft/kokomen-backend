@@ -66,7 +66,7 @@ public class SystemDesignInterviewFacadeService {
      * LLM 호출(트랜잭션 밖) → 저장과 토큰 차감. 락 안의 준비가 응답을 받지 못해 다시 보낸 직전 역질문(60초 안, 같은 내용)으로 보면
      * LLM을 부르지 않고 새로 저장하지 않으며 직전 행의 응답을 그대로 준다(차감 없음). 락은 finally 한 곳에서 풀고, 저장 트랜잭션은
      * 락을 풀기 전에 커밋되므로 다음 요청은 늘어난 개수와 방금 저장한 역질문, 줄어든 토큰을 본다. LLM이 실패하면 저장도 차감도 없다.
-     * 차감은 저장 커밋 직전에 따로 커밋되어, 그 사이(수 ms)에 다시 보낸 요청은 재시도로 보이지 않고 토큰 부족(400)을 받을 수 있다.
+     * 차감은 역질문 저장과 한 트랜잭션으로 커밋되므로, 다시 보낸 요청은 줄어든 토큰과 저장된 역질문을 함께 보거나 둘 다 보지 못한다.
      */
     public SystemDesignRequirementAnswerResponse askRequirementQuestion(Long interviewId,
                                                                         SystemDesignRequirementQuestionRequest request,
@@ -114,9 +114,9 @@ public class SystemDesignInterviewFacadeService {
     /**
      * 사전 검사(소유자 → 끝난 면접 → 요구사항 단계 → 질문 순번) → 답변 길이 → 다이어그램 → 토큰 1개 보유 → 진행 락 → 락 안에서 준비 →
      * 워커 제출 순서다. 상태를 입력과 토큰보다 먼저 봐서, 응답을 받지 못한 마지막 답변을 다시 보내면 마지막 토큰을 썼더라도
-     * 토큰 부족이 아니라 끝난 면접으로 알린다. 다만 차감(REQUIRES_NEW)은 답변 저장이 커밋되기 직전에 따로 커밋되므로, 그 사이(수 ms)에
-     * 다시 보낸 요청은 토큰 부족(400)을 받을 수 있다. 락 안의 준비가 실패하면 여기서 락을 풀고, 워커에 넘긴 뒤에는 워커가 푼다.
-     * 토큰은 워커가 답변 저장에 성공한 뒤에 차감한다.
+     * 토큰 부족이 아니라 끝난 면접으로 알린다. 차감은 답변 저장과 한 트랜잭션으로 커밋되므로, 다시 보낸 요청이 줄어든 토큰만 보고 저장된
+     * 답변은 보지 못하는 틈이 없다. 락 안의 준비가 실패하면 여기서 락을 풀고, 워커에 넘긴 뒤에는 워커가 푼다.
+     * 토큰은 워커가 답변을 저장하는 트랜잭션에서 차감한다.
      */
     public void submitAnswer(Long interviewId, Integer questionOrder, SystemDesignAnswerRequest request,
                              MemberAuth memberAuth) {

@@ -10,6 +10,7 @@ import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ConflictException;
 import com.samhap.kokomen.global.exception.ForbiddenException;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
@@ -90,6 +91,8 @@ class SystemDesignRequirementQuestionServiceTest extends BaseTest {
     private TokenPurchaseRepository tokenPurchaseRepository;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     // TRUNCATE 뒤에는 테이블마다 id가 1부터 다시 시작한다. 테이블마다 다른 수의 행(회원 1, 문제 2, 시스템 설계 면접 3, 면접 4,
     // 역질문 1)을 먼저 두어, 각 테스트가 만드는 회원·문제·시스템 설계 면접·면접의 id가 서로 같아지지 않게 한다. 면접이나 문제를
@@ -703,6 +706,59 @@ class SystemDesignRequirementQuestionServiceTest extends BaseTest {
         assertAll(
                 () -> assertThat(readRequirementQuestions(systemDesignInterview)).hasSize(1),
                 () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(6)
+        );
+    }
+
+    // 차감과 역질문 저장은 한 커밋이다. 토큰이 딱 7개일 때 차감한 뒤 저장의 커밋이 실패해도 토큰이 그대로라, 같은 질문을 다시 물을 수 있다
+    // (7개 확인을 다시 통과한다). 차감만 따로 커밋되면 6개가 남아 다시 물으면 토큰 부족(400)이다.
+    @Test
+    void 토큰이_딱_7개일_때_역질문_저장이_차감_뒤_롤백되면_다시_물을_수_있다() {
+        // given
+        Member member = saveMemberWithRequirementQuestionTokens();
+        SystemDesignInterview systemDesignInterview = saveSystemDesignInterview(member,
+                problemTestSupport.saveProblem(), SystemDesignStage.REQUIREMENTS);
+        Long interviewId = systemDesignInterview.getInterview().getId();
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        RequirementQuestionDraft failedDraft = requirementQuestionService.prepare(interviewId, member.getId(),
+                "하루에 몇 개나 만들어지나요?");
+        assertThatThrownBy(() -> requirementQuestionService.save(failedDraft,
+                SystemDesignRequirementAnswerResultFixtureBuilder.builder().build()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+
+        // when
+        requirementQuestionService.save(
+                requirementQuestionService.prepare(interviewId, member.getId(), "하루에 몇 개나 만들어지나요?"),
+                SystemDesignRequirementAnswerResultFixtureBuilder.builder().build());
+
+        // then
+        assertAll(
+                () -> assertThat(readRequirementQuestions(systemDesignInterview)).hasSize(1),
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(6)
+        );
+    }
+
+    // 커밋에 실패한 역질문을 다시 저장하면 그 역질문의 토큰은 한 번만 빠진다.
+    @Test
+    void 커밋에_실패한_단계를_다시_저장하면_토큰을_한_번만_차감한다() {
+        // given
+        Member member = saveMemberWithTokens(10);
+        SystemDesignInterview systemDesignInterview = saveSystemDesignInterview(member,
+                problemTestSupport.saveProblem(), SystemDesignStage.REQUIREMENTS);
+        Long interviewId = systemDesignInterview.getInterview().getId();
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        RequirementQuestionDraft draft = requirementQuestionService.prepare(interviewId, member.getId(),
+                "하루에 몇 개나 만들어지나요?");
+        assertThatThrownBy(() -> requirementQuestionService.save(draft,
+                SystemDesignRequirementAnswerResultFixtureBuilder.builder().build()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+
+        // when
+        requirementQuestionService.save(draft, SystemDesignRequirementAnswerResultFixtureBuilder.builder().build());
+
+        // then
+        assertAll(
+                () -> assertThat(readRequirementQuestions(systemDesignInterview)).hasSize(1),
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(9)
         );
     }
 
