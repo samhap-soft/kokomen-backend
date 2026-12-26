@@ -49,5 +49,13 @@ public interface MemberRepository extends JpaRepository<Member, Long> {
     @Modifying
     @Query("UPDATE Member m SET m.score = greatest(m.score + :delta, 0) WHERE m.id = :memberId")
     int addScoreModifying(@Param("memberId") Long memberId, @Param("delta") int delta);
+
+    /**
+     * 탈퇴한 회원의 닉네임을 지우고 점수를 0으로 둔다. 두 컬럼을 늘 함께 쓴다. 엔티티로 고치면 바꾼 컬럼만 UPDATE하므로(@DynamicUpdate),
+     * 탈퇴가 읽어 둔 점수가 0이면 점수 컬럼이 빠져 그사이 면접이 더해 커밋한 점수가 탈퇴한 회원에게 남는다. 영속성 컨텍스트를 거치지 않는다.
+     */
+    @Modifying
+    @Query("UPDATE Member m SET m.nickname = null, m.score = 0 WHERE m.id = :memberId")
+    int withdrawModifying(@Param("memberId") Long memberId);
 }
 

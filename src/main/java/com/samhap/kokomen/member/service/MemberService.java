@@ -130,13 +130,16 @@ public class MemberService {
         member.updateProfile(profileUpdateRequest.nickname());
     }
 
+    /**
+     * 소셜 로그인 정보를 지우고 회원의 닉네임과 점수를 지운다. 점수는 읽어 둔 엔티티와 견주지 않고 UPDATE로 0을 쓴다. 탈퇴하는 사이(소셜 연동
+     * 해제 HTTP 등) 다른 트랜잭션이 끝낸 면접의 점수를 더해 커밋했어도 지운다. 그 면접의 저장이 회원 행을 쥐고 있으면 그 커밋을 기다렸다가 쓴다.
+     */
     @Transactional
     public void withdraw(Member member) {
         // 소셜로그인 정보들을 먼저 삭제
         List<MemberSocialLogin> socialLogins = memberSocialLoginRepository.findByMember_Id(member.getId());
         memberSocialLoginRepository.deleteAll(socialLogins);
-        // Member 엔티티 탈퇴 처리
-        member.withdraw();
+        memberRepository.withdrawModifying(member.getId());
     }
 
     public void validateAdmin(Long memberId) {

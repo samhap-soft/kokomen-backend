@@ -261,8 +261,11 @@ public class CodeReviewRaceTestSupport {
      *
      * <p>회원 행을 쓰는 다른 요청(프로필 수정, 탈퇴)이 저장 트랜잭션 도중에 커밋되는 경우를 만든다. 저장이 회원 행을 아직 잠그지 않았으면 other가
      * 먼저 커밋하고, 잠갔으면 other가 그 행을 기다리다 저장이 커밋된 뒤에 커밋한다.
+     *
+     * @return 저장을 풀 때 other가 아직 끝나지 않았으면(저장이 쥔 tableName 행 잠금을 기다리고 있었으면) true. 어느 순서로 커밋됐는지를
+     *         테스트가 단언에 쓴다
      */
-    public void runWhileTokenChargePaused(Long memberId, Runnable save, Runnable other, String tableName)
+    public boolean runWhileTokenChargePaused(Long memberId, Runnable save, Runnable other, String tableName)
             throws Exception {
         Pause pause = pauseTokenCharge(memberId);
         ExecutorService saver = Executors.newSingleThreadExecutor();
@@ -275,9 +278,11 @@ public class CodeReviewRaceTestSupport {
             }
             Future<?> running = otherRunner.submit(other);
             awaitDoneOrRowLockWait(running, tableName);
+            boolean otherWaited = !running.isDone();
             pause.release();
             saving.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             running.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            return otherWaited;
         } finally {
             // 단언이 중간에 실패해도 멈춘 저장을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 잠금이나 쓰기가 남지 않게 한다.
             pause.release();

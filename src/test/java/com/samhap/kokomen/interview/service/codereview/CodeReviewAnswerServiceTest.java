@@ -327,23 +327,29 @@ class CodeReviewAnswerServiceTest extends BaseTest {
 
     /**
      * 탈퇴는 닉네임을 지우고 점수를 0으로 둔다. 마지막 답변 저장이 탈퇴 전에 읽은 회원 엔티티로 전 컬럼을 다시 쓰면 탈퇴한 회원의 닉네임이
-     * 되살아나 랭킹과 공개 리포트에 다시 보인다. 탈퇴 쪽이 언제 커밋되는지는 저장의 잠금 순서에 따라 달라 점수는 보지 않는다.
+     * 되살아나 랭킹과 공개 리포트에 다시 보인다. 저장은 점수 UPDATE로 회원 행을 쥔 채 차감 직전에 서므로, 탈퇴의 UPDATE는 그 행을 기다렸다가
+     * 저장이 커밋한 뒤에 쓴다. 탈퇴가 읽어 둔 점수(0)와 견주어 점수 컬럼을 빼지 않고 늘 함께 써야, 저장이 더한 점수도 0이 된다.
      */
     @Test
-    void 마지막_답변을_저장하는_사이_탈퇴하면_닉네임이_되살아나지_않는다() throws Exception {
+    void 마지막_답변을_저장하는_사이_탈퇴하면_닉네임과_점수가_되살아나지_않는다() throws Exception {
         // given
         Member member = saveMember(1);
         Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
         AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
 
         // when
-        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+        boolean withdrawWaited = raceTestSupport.runWhileTokenChargePaused(member.getId(),
                 () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
                 () -> authService.withdraw(new MemberAuth(member.getId())),
                 MEMBER_TABLE);
 
         // then
-        assertThat(memberRepository.findById(member.getId()).orElseThrow().getNickname()).isNull();
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(withdrawWaited).isTrue(),
+                () -> assertThat(reloaded.getNickname()).isNull(),
+                () -> assertThat(reloaded.getScore()).isZero()
+        );
     }
 
     /**
