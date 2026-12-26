@@ -12,9 +12,12 @@ import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.interview.domain.ProceedFailureCause;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RBucket;
 import org.redisson.client.codec.StringCodec;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,6 +27,9 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
     private static final Long INTERVIEW_ID = 23L;
     private static final int STEP = 0;
     private static final Long MEMBER_ID = 7L;
+    // Redis PTTL: 키가 없으면 -2, TTL이 없으면 -1
+    private static final long NO_KEY = -2;
+    private static final long NO_TTL = -1;
 
     @Autowired
     private CodeReviewProceedFailureCounter failureCounter;
@@ -67,6 +73,29 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
         assertThat(counterLogs.list).filteredOn(event -> event.getLevel() == Level.ERROR)
                 .singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
                         .contains("failCount: 3", "LLM=1", "REJECTED=0", "DEADLINE=2"));
+    }
+
+    // 원인별 횟수 키도 연속 실패 횟수 키와 함께 마지막 실패부터 만료돼야 반복 실패 로그의 원인 합이 횟수와 맞는다. 0분에 LLM, 40분과
+    // 80분에 DEADLINE으로 실패하면 세 번째 실패 로그는 LLM=1, DEADLINE=2다. Redis 시간은 앞당길 수 없어 키마다 남은 TTL을 40분씩 줄인다.
+    @Test
+    void 원인별_횟수는_연속_실패_횟수와_함께_마지막_실패부터_만료된다() {
+        // when
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
+        elapse(Duration.ofMinutes(40));
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.DEADLINE);
+        elapse(Duration.ofMinutes(40));
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.DEADLINE);
+
+        // then
+        assertAll(
+                () -> assertThat(counterLogs.list).filteredOn(event -> event.getLevel() == Level.ERROR)
+                        .singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
+                                .contains("failCount: 3", "LLM=1", "REJECTED=0", "DEADLINE=2")),
+                () -> assertThat(counterKeys()).filteredOn(key -> remainTimeToLive(key) != NO_KEY)
+                        .hasSize(3)
+                        .allSatisfy(key -> assertThat(remainTimeToLive(key))
+                                .isGreaterThan(Duration.ofMinutes(59).toMillis()))
+        );
     }
 
     // 실패할 때마다 TTL을 다시 거는지(마지막 실패 기준) 보려고 첫 실패 뒤 TTL을 1분으로 줄여 둔다.
@@ -124,6 +153,37 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
                 () -> assertThat(counterLogs.list).isNotEmpty()
                         .allSatisfy(event -> assertThat(event.getLevel()).isEqualTo(Level.WARN))
         );
+    }
+
+    // 이 단계의 실패 횟수 키와 원인 키마다 남은 TTL을 elapsed만큼 줄인다. 남은 시간이 없으면 만료된 것이라 지운다.
+    private void elapse(Duration elapsed) {
+        for (String key : counterKeys()) {
+            RBucket<String> bucket = redissonClient.getBucket(key, StringCodec.INSTANCE);
+            long remainingMillis = bucket.remainTimeToLive();
+            if (remainingMillis == NO_KEY) {
+                continue;
+            }
+            assertThat(remainingMillis).as("TTL 없이 남은 실패 횟수 키 %s", key).isNotEqualTo(NO_TTL);
+            long leftMillis = remainingMillis - elapsed.toMillis();
+            if (leftMillis <= 0) {
+                bucket.delete();
+            } else {
+                bucket.expire(Duration.ofMillis(leftMillis));
+            }
+        }
+    }
+
+    private List<String> counterKeys() {
+        List<String> keys = new ArrayList<>();
+        keys.add(CodeReviewProceedFailureCounter.createKey(INTERVIEW_ID, STEP));
+        for (ProceedFailureCause cause : ProceedFailureCause.values()) {
+            keys.add(CodeReviewProceedFailureCounter.createCauseKey(INTERVIEW_ID, STEP, cause));
+        }
+        return keys;
+    }
+
+    private long remainTimeToLive(String key) {
+        return redissonClient.getBucket(key, StringCodec.INSTANCE).remainTimeToLive();
     }
 
     private long errorCount() {
