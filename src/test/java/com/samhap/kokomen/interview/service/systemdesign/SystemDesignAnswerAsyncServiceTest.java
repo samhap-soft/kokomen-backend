@@ -55,6 +55,8 @@ import com.samhap.kokomen.token.service.TokenFacadeService;
 import io.micrometer.core.instrument.MockClock;
 import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,11 +64,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RScript;
 import org.redisson.client.codec.StringCodec;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -397,6 +401,65 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
                 () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
                 () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.LLM_PENDING),
                 () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
+                () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isNull(),
+                () -> assertThat(redisService.get(lockKeyOf(member), String.class)).contains(retriedLockValue)
+        );
+    }
+
+    // 다시 낸 제출이 답을 저장하고(실패 횟수를 지우고 COMPLETED) 락까지 풀었으면 앞 채점은 빈 락을 본다. 빈 락도 이 제출의 락이 아니다.
+    @Test
+    void 마감을_넘긴_앞_채점은_락이_비었으면_다시_낸_제출이_끝낸_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        Long interviewId = interviewIdOf(systemDesignInterview);
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+        redisService.deleteKey(lockKeyOf(member));
+        stateStore.markCompleted(interviewId, 2);
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
+                () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.COMPLETED),
+                () -> assertThat(readFailCount(interviewId, 2)).isNull(),
+                () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isNull()
+        );
+    }
+
+    // 락을 보며 쓰는 스크립트가 Redis 오류로 실패하면 누구의 상태였는지 몰라 실패 횟수를 세지 않고, 일반 실패 경로(무조건 LLM_FAILED와 LLM
+    // 원인)로 넘어가 다시 낸 제출의 상태와 횟수를 바꾸지도 않는다.
+    @Test
+    void 마감_실패를_락을_보며_쓰다_Redis가_실패해도_다시_낸_제출의_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        Long interviewId = interviewIdOf(systemDesignInterview);
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+        String retriedLockValue = UUID.randomUUID().toString();
+        redisService.deleteKey(lockKeyOf(member));
+        redisService.acquireLockWithValue(lockKeyOf(member), retriedLockValue, Duration.ofMinutes(5));
+        failureCounter.recordFailure(interviewId, 2, member.getId(), ProceedFailureCause.LLM);
+        stateStore.markPending(interviewId, 2);
+        AtomicBoolean twoKeyScriptFailed = failTwoKeyScripts();
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> assertThat(twoKeyScriptFailed).isTrue(),
+                () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.LLM_PENDING),
+                () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
+                () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.LLM)).isEqualTo("1"),
                 () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isNull(),
                 () -> assertThat(redisService.get(lockKeyOf(member), String.class)).contains(retriedLockValue)
         );
@@ -769,6 +832,28 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
     private SystemDesignAnswerAsyncService assemble(ThreadPoolTaskExecutor executor) {
         return new SystemDesignAnswerAsyncService(answerService, systemDesignAnswerBedrockClient, stateStore,
                 failureCounter, proceedLock, executor, meterRegistry);
+    }
+
+    // 키 두 개(진행 락, 상태)를 받는 스크립트만 Redis 오류로 실패시킨다. 락 해제처럼 키가 하나인 스크립트는 그대로 돈다. 실패시켰는지 돌려준다.
+    private AtomicBoolean failTwoKeyScripts() {
+        AtomicBoolean failed = new AtomicBoolean();
+        willAnswer(invocation -> {
+            RScript script = (RScript) invocation.callRealMethod();
+            return Proxy.newProxyInstance(RScript.class.getClassLoader(), new Class<?>[]{RScript.class},
+                    (proxy, method, args) -> {
+                        if ("eval".equals(method.getName()) && args != null && args.length > 3
+                                && args[3] instanceof List<?> keys && keys.size() == 2) {
+                            failed.set(true);
+                            throw new org.redisson.client.RedisException("주입한 Redis 오류");
+                        }
+                        try {
+                            return method.invoke(script, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        }).given(redissonClient).getScript(StringCodec.INSTANCE);
+        return failed;
     }
 
     private String readFailCount(Long interviewId, int questionOrder) {

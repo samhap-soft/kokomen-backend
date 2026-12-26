@@ -149,8 +149,8 @@ public class InterviewProceedBedrockFlowAsyncService {
         try {
             if (!redisService.setValueIfLockHeld(lockKey, lockValue, interviewProceedStateKey,
                     InterviewProceedState.LLM_FAILED.name(), Duration.ofSeconds(300))) {
-                log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않습니다 - interviewProceedStateKey: {}",
-                        interviewProceedStateKey);
+                log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않았습니다(또는 기록했는지 확인하지 못했습니다) - "
+                        + "interviewProceedStateKey: {}", interviewProceedStateKey);
             }
         } catch (RuntimeException e) {
             log.warn("시작 마감 실패 상태 기록 실패 - interviewProceedStateKey: {}", interviewProceedStateKey, e);

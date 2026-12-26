@@ -137,8 +137,9 @@ public class SystemDesignAnswerAsyncService {
             return;
         }
         if (!marked) {
-            log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않습니다 - interviewId: {}, questionOrder: {}, "
-                    + "memberId: {}", draft.interviewId(), draft.questionOrder(), draft.memberId());
+            log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않았습니다(또는 기록했는지 확인하지 못했습니다) - "
+                    + "interviewId: {}, questionOrder: {}, memberId: {}", draft.interviewId(), draft.questionOrder(),
+                    draft.memberId());
             return;
         }
         failureCounter.recordFailure(draft.interviewId(), draft.questionOrder(), draft.memberId(),

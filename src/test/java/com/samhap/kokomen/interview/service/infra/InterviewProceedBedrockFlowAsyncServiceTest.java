@@ -343,6 +343,34 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         );
     }
 
+    // 다른 인스턴스에서 다시 낸 제출이 답을 커밋하고 락까지 풀었으면, 앞 제출은 빈 락을 본다. 빈 락도 이 제출의 락이 아니므로 쓰지 않는다.
+    @Test
+    void 마감을_넘긴_앞_제출은_락이_비었으면_다시_낸_제출이_커밋한_상태를_덮지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId());
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue);
+        takeOverLockWithCompletedRetry(lockKey, interview, curQuestion);
+        redisService.deleteKey(lockKey);
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.COMPLETED),
+                () -> assertThat(redisService.get(lockKey, String.class)).isEmpty()
+        );
+    }
+
     // 락을 보며 쓰는 스크립트가 Redis 오류로 실패해도, 일반 실패 경로(무조건 LLM_FAILED)로 넘어가 다시 낸 제출의 상태를 덮지 않는다.
     @Test
     void 마감_실패를_락을_보며_쓰다_Redis가_실패해도_다시_낸_제출의_상태를_덮지_않는다() {

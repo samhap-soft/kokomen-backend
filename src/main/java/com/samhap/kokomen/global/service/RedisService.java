@@ -92,9 +92,10 @@ public class RedisService {
 
     /**
      * 락(lockKey)이 아직 lockValue일 때만 key에 value를 ttl로 쓴다. 락을 잡은 요청이 아니면 쓰지 않으므로, 락이 TTL로 풀린 뒤 다른 요청이
-     * 다시 잡았으면 그 요청이 쓴 값을 덮지 않는다. Redisson이 응답을 잃은 EVAL을 다시 보내도 같은 값을 다시 쓸 뿐이다.
+     * 다시 잡았거나 락이 비었으면 그 값을 덮지 않는다. Redisson은 응답을 잃은 EVAL을 다시 보내는데, 락이 그대로면 같은 값을 다시 쓸 뿐이다.
      *
-     * @return 썼으면 true. 락이 없거나 다른 값이면 false
+     * @return 이번 실행이 썼으면 true. 락이 없거나 다른 값이면 false다. 응답을 잃은 첫 실행이 쓴 뒤 다시 보내기 전에 락이 풀렸으면 썼어도
+     *         false일 수 있다
      */
     public boolean setValueIfLockHeld(String lockKey, String lockValue, String key, String value, Duration ttl) {
         RScript rScript = redissonClient.getScript(StringCodec.INSTANCE);
