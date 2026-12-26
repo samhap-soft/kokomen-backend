@@ -1,13 +1,20 @@
 package com.samhap.kokomen.interview.service.codereview;
 
+import com.samhap.kokomen.interview.domain.ProceedFailureCause;
 import com.samhap.kokomen.interview.external.CodeReviewBedrockClient;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewAnswerService.AnswerDraft;
 import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.ReviewDraft;
+import com.samhap.kokomen.interview.service.infra.BedrockFlowStartDeadline;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedLock;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 
@@ -24,6 +31,9 @@ import org.springframework.stereotype.Service;
  * 늘리지 않는다. 로그만 남긴다. 진행 락은 제출이 실패하면 제출 스레드가, 제출에 성공하면 워커의 finally가 한 번 푼다. LLM_FAILED를 남길
  * 때마다 그 단계의 연속 실패 횟수를 세고, 저장하면 지운다.
  *
+ * <p>제출 시각부터 시작 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE) 안에 워커가 시작하지 못한 평가는 LLM을 부르지 않고 이 시도의
+ * LLM_FAILED로 끝낸다(원인 DEADLINE). 시도 id로 거르므로 그사이 다시 낸 제출의 상태는 건드리지 않는다.
+ *
  * <p>실행기와 진행 락은 시스템 설계와 같은 것(bedrockFlowCallbackExecutor, 회원 단위 진행 락)을 쓴다. draft의 command에는 핵심 포인트가
  * 들어 있으므로 로그에는 식별 값만 남긴다.
  */
@@ -38,6 +48,7 @@ public class CodeReviewEvaluationAsyncService {
     private final CodeReviewProceedFailureCounter failureCounter;
     private final SystemDesignProceedLock proceedLock;
     private final ThreadPoolTaskExecutor executor;
+    private final BedrockFlowStartDeadline startDeadline;
 
     public CodeReviewEvaluationAsyncService(CodeReviewReviewService reviewService,
                                             CodeReviewAnswerService answerService,
@@ -46,7 +57,9 @@ public class CodeReviewEvaluationAsyncService {
                                             CodeReviewProceedFailureCounter failureCounter,
                                             SystemDesignProceedLock proceedLock,
                                             @Qualifier("bedrockFlowCallbackExecutor")
-                                            ThreadPoolTaskExecutor bedrockFlowCallbackExecutor) {
+                                            ThreadPoolTaskExecutor bedrockFlowCallbackExecutor,
+                                            Clock clock,
+                                            MeterRegistry meterRegistry) {
         this.reviewService = reviewService;
         this.answerService = answerService;
         this.bedrockClient = bedrockClient;
@@ -54,6 +67,8 @@ public class CodeReviewEvaluationAsyncService {
         this.failureCounter = failureCounter;
         this.proceedLock = proceedLock;
         this.executor = bedrockFlowCallbackExecutor;
+        this.startDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
+                BedrockFlowStartDeadline.CODE_REVIEW_FLOW);
     }
 
     /**
@@ -90,20 +105,33 @@ public class CodeReviewEvaluationAsyncService {
                         Runnable evaluation) {
         Map<String, String> mdcContext = MDC.getCopyOfContextMap();
         try {
+            Instant submittedAt = startDeadline.submittedAt();
             executor.execute(() -> evaluate(interviewId, step, memberId, attemptId, lockValue, mdcContext,
-                    evaluation));
+                    submittedAt, evaluation));
         } catch (RuntimeException e) {
             log.error("코드 리뷰 평가 작업 제출 실패 - interviewId: {}, step: {}, memberId: {}", interviewId, step, memberId,
                     e);
-            markFailedQuietly(interviewId, step, memberId, attemptId);
+            boolean rejected = e instanceof TaskRejectedException;
+            if (rejected) {
+                startDeadline.recordRejected();
+            }
+            markFailedQuietly(interviewId, step, memberId, attemptId,
+                    rejected ? ProceedFailureCause.REJECTED : ProceedFailureCause.LLM);
             proceedLock.release(memberId, lockValue);
         }
     }
 
     private void evaluate(Long interviewId, int step, Long memberId, String attemptId, String lockValue,
-                          Map<String, String> mdcContext, Runnable evaluation) {
+                          Map<String, String> mdcContext, Instant submittedAt, Runnable evaluation) {
         try {
             restoreMdc(mdcContext);
+            Duration waited = startDeadline.recordStart(submittedAt);
+            if (startDeadline.isExpired(waited)) {
+                log.error("코드 리뷰 평가 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, step: {}, memberId: {}, "
+                        + "waitedMillis: {}", startDeadline.flow(), interviewId, step, memberId, waited.toMillis());
+                markFailedQuietly(interviewId, step, memberId, attemptId, ProceedFailureCause.DEADLINE);
+                return;
+            }
             evaluation.run();
             failureCounter.clear(interviewId, step);
             // 저장은 지금 시도일 때만 했다. 그사이 값이 TTL로 사라졌으면 쓰지 않는다(결과는 DB가 정한다).
@@ -114,7 +142,7 @@ public class CodeReviewEvaluationAsyncService {
                     interviewId, step, memberId, attemptId);
         } catch (Exception e) {
             log.error("코드 리뷰 평가 실패 - interviewId: {}, step: {}, memberId: {}", interviewId, step, memberId, e);
-            markFailedQuietly(interviewId, step, memberId, attemptId);
+            markFailedQuietly(interviewId, step, memberId, attemptId, ProceedFailureCause.LLM);
         } finally {
             proceedLock.release(memberId, lockValue);
             MDC.clear();
@@ -124,7 +152,8 @@ public class CodeReviewEvaluationAsyncService {
     // 평가 상태가 이 시도의 LLM_PENDING일 때만 LLM_FAILED로 바꾸고 그 단계의 연속 실패 횟수를 센다. 다른 시도의 값이거나 값이 없으면
     // 아무것도 바꾸지 않는다. 실패 기록마저 실패하면(Redis 오류) 상태가 LLM_PENDING으로 남고, 폴링은 TTL이 지나면 LLM_FAILED로 본다.
     // 이때는 지금 시도인지 알 수 없어 횟수도 세지 않는다. 횟수 기록은 Redis 오류를 삼키므로 락 해제를 막지 않는다.
-    private void markFailedQuietly(Long interviewId, int step, Long memberId, String attemptId) {
+    private void markFailedQuietly(Long interviewId, int step, Long memberId, String attemptId,
+                                   ProceedFailureCause cause) {
         boolean marked;
         try {
             marked = stateStore.markFailed(interviewId, step, attemptId);
@@ -137,7 +166,7 @@ public class CodeReviewEvaluationAsyncService {
                     interviewId, step, memberId, attemptId);
             return;
         }
-        failureCounter.recordFailure(interviewId, step, memberId);
+        failureCounter.recordFailure(interviewId, step, memberId, cause);
     }
 
     private static void restoreMdc(Map<String, String> mdcContext) {

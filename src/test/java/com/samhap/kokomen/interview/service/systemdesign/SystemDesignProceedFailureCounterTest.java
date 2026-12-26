@@ -10,6 +10,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.interview.domain.ProceedFailureCause;
 import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -65,11 +66,11 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
     void 실패를_기록할_때마다_횟수가_오르고_마지막_실패부터_1시간_뒤_만료된다() {
         // given
         String key = SystemDesignProceedFailureCounter.createKey(INTERVIEW_ID, QUESTION_ORDER);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
         redissonClient.getBucket(key, StringCodec.INSTANCE).expire(Duration.ofMinutes(1));
 
         // when
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
 
         // then
         assertAll(
@@ -80,17 +81,31 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
         );
     }
 
+    // 반복 실패 알림은 같은 질문이 결정적으로 거듭 실패하는 것(출력 잘림 반복)을 알아채려는 것이다. 요청이 몰려 시작 마감을 넘긴 실패와
+    // 섞여도 가를 수 있게, 세 번째 연속 실패 로그에 원인별 횟수를 함께 남긴다.
+    @Test
+    void 세_번째_연속_실패_로그에_실패_원인이_함께_남는다() {
+        // when
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.DEADLINE);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.DEADLINE);
+
+        // then
+        assertThat(errorMessages()).singleElement().satisfies(message -> assertThat(message)
+                .contains(REPEATED_FAILURE, "failCount: 3", "LLM=1", "REJECTED=0", "DEADLINE=2"));
+    }
+
     // 횟수는 올렸는데 TTL을 걸다 Redis가 실패한 경우다. 이미 아는 횟수로 반복 실패 알림은 그대로 남긴다.
     @Test
     void TTL을_걸다_Redis가_실패해도_세_번째_실패의_반복_실패_ERROR는_남긴다() {
         // given
         String key = SystemDesignProceedFailureCounter.createKey(INTERVIEW_ID, QUESTION_ORDER);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
         willThrow(new IllegalStateException("Redis 연결이 끊겼어요.")).given(redissonClient).getBucket(key);
 
         // when
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
 
         // then
         assertAll(
@@ -106,7 +121,7 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
     void 같은_질문에서_세_번째_실패부터_실패할_때마다_반복_실패_ERROR를_한_줄_남긴다() {
         // when
         for (int attempt = 1; attempt <= 4; attempt++) {
-            failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+            failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
         }
 
         // then
@@ -120,10 +135,10 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
     @Test
     void 다른_질문과_다른_면접의_실패는_따로_센다() {
         // when
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER - 1, MEMBER_ID);
-        failureCounter.recordFailure(INTERVIEW_ID + 1, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER - 1, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID + 1, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
 
         // then
         assertAll(
@@ -141,13 +156,13 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
     void 지우면_키가_없어지고_다음_실패는_1부터_센다() {
         // given
         String key = SystemDesignProceedFailureCounter.createKey(INTERVIEW_ID, QUESTION_ORDER);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
 
         // when
         failureCounter.clear(INTERVIEW_ID, QUESTION_ORDER);
         boolean existsAfterClear = redisTemplate.hasKey(key);
-        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID, ProceedFailureCause.LLM);
 
         // then
         assertAll(
@@ -166,7 +181,8 @@ class SystemDesignProceedFailureCounterTest extends BaseTest {
 
         // when & then
         assertAll(
-                () -> assertThatCode(() -> failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID))
+                () -> assertThatCode(() -> failureCounter.recordFailure(INTERVIEW_ID, QUESTION_ORDER, MEMBER_ID,
+                        ProceedFailureCause.LLM))
                         .doesNotThrowAnyException(),
                 () -> assertThatCode(() -> failureCounter.clear(INTERVIEW_ID, QUESTION_ORDER))
                         .doesNotThrowAnyException(),

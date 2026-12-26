@@ -19,15 +19,19 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.exception.ExternalApiException;
+import com.samhap.kokomen.global.config.AsyncConfig;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
+import com.samhap.kokomen.global.fixture.async.ManualTaskExecutor;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignDiagramFixture;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemContextFixture;
+import com.samhap.kokomen.global.fixture.time.MutableClock;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.InterviewState;
+import com.samhap.kokomen.interview.domain.ProceedFailureCause;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignAnswer;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignDiagram;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignInterview;
@@ -49,9 +53,12 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -104,6 +111,16 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
     @Autowired
     private CodeReviewRaceTestSupport raceTestSupport;
 
+    private static final String FLOW = "system-design";
+    private static final String FLOW_TAG = "flow";
+    private static final String QUEUE_WAIT_METRIC = "bedrock_flow_queue_wait";
+    private static final String DEADLINE_EXPIRED_METRIC = "bedrock_flow_deadline_expired";
+    private static final String REJECTED_METRIC = "bedrock_flow_rejected";
+    private static final Duration DEADLINE = AsyncConfig.BEDROCK_FLOW_START_DEADLINE;
+    private static final long CONCURRENT_TASK_TIMEOUT_MILLIS = 10_000;
+
+    private final MutableClock clock = new MutableClock();
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     private SystemDesignAnswerAsyncService asyncService;
     private Logger failureCounterLogger;
     private ListAppender<ILoggingEvent> failureCounterLogs;
@@ -268,7 +285,8 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assertAll(
                 () -> assertThat(stateStore.find(interviewIdOf(systemDesignInterview), 2))
                         .contains(InterviewProceedState.LLM_FAILED),
-                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any())
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
+                () -> assertThat(meterRegistry.get(REJECTED_METRIC).tag(FLOW_TAG, FLOW).counter().count()).isOne()
         );
     }
 
@@ -314,6 +332,182 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
                 () -> assertThat(readTokenCount(member)).isEqualTo(5),
                 // 해제가 실제로 실패해 키가 남아 있다. 남은 키는 TTL이 지나면 사라진다.
                 () -> assertThat(redisService.get(lockKeyOf(member), String.class)).contains(lockValue)
+        );
+    }
+
+    // 요청이 몰려 제출 뒤 시작 마감 안에 시작하지 못한 채점은 LLM을 부르지 않는다. 폴링 한도를 넘긴 낡은 채점에 LLM을 쓰지 않고 실패로
+    // 끝내 다시 내게 한다. 저장·차감이 없고 락은 워커가 한 번 푼다. 실패 횟수는 원인 DEADLINE으로 센다.
+    @Test
+    void 마감을_넘겨_시작한_채점은_LLM을_부르지_않고_LLM_FAILED로_끝나고_락을_푼다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        Long interviewId = interviewIdOf(systemDesignInterview);
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+
+        // when
+        clock.advance(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertNothingSaved(systemDesignInterview, member, 6);
+        assertAll(
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
+                () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
+                () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isEqualTo("1"),
+                () -> assertThat(meterRegistry.get(DEADLINE_EXPIRED_METRIC).tag(FLOW_TAG, FLOW).counter().count())
+                        .isOne()
+        );
+    }
+
+    // 6번째 답변도 같은 시작 마감(5초)이다. 마감을 넘기면 L3를 부르지 않아 면접을 끝내지 않고, 다시 내면 처음부터 채점한다.
+    @Test
+    void 마감을_넘겨_시작한_여섯_번째_답변은_L3를_부르지_않고_면접을_끝내지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(B, B, C, A, B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 6);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+
+        // when
+        clock.advance(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateEnd(any()),
+                () -> assertThat(stateStore.find(interviewIdOf(systemDesignInterview), 6))
+                        .contains(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(readInterviewState(systemDesignInterview)).isEqualTo(InterviewState.IN_PROGRESS),
+                () -> assertThat(readTokenCount(member)).isOne(),
+                () -> assertThat(redisService.get(lockKeyOf(member), String.class)).isEmpty()
+        );
+    }
+
+    // 경계: 기다린 시간이 정확히 시작 마감이면 마감 안이다(넘었을 때만 끊는다).
+    @Test
+    void 마감까지만_기다린_채점은_그대로_LLM을_부른다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        given(systemDesignAnswerBedrockClient.evaluateAnswer(draft.answerCommand()))
+                .willReturn(new SystemDesignAnswerEvaluation(A, "단축 키 충돌 처리가 분명해요.", "다듬은 3번 질문이에요."));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+
+        // when
+        clock.advance(DEADLINE);
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> assertThat(stateStore.find(interviewIdOf(systemDesignInterview), 2))
+                        .contains(InterviewProceedState.COMPLETED),
+                () -> assertThat(readTokenCount(member)).isEqualTo(5)
+        );
+    }
+
+    // 실제 실행기에서 스레드가 모두 바빠 큐에서 기다리다 마감을 넘긴 채점은, 배포로 실행기를 닫을 때 큐에서 꺼내 LLM 없이 바로 끝낸다.
+    // 종료 대기(작업이 끝나기를 기다림) 동안 낡은 채점에 LLM을 부르지 않는다.
+    @Test
+    void 스레드가_모두_바빠_큐에서_마감을_넘긴_채점은_종료할_때_LLM_없이_끝난다() throws InterruptedException {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(1);
+        executor.setMaxPoolSize(1);
+        executor.setQueueCapacity(1);
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationMillis(CONCURRENT_TASK_TIMEOUT_MILLIS);
+        executor.initialize();
+        CountDownLatch busyStarted = new CountDownLatch(1);
+        CountDownLatch busyReleased = new CountDownLatch(1);
+        try {
+            executor.execute(() -> {
+                busyStarted.countDown();
+                awaitQuietly(busyReleased);
+            });
+            assertThat(busyStarted.await(CONCURRENT_TASK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+            assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+            assertThat(executor.getQueueSize()).isOne();
+
+            // when
+            clock.advance(DEADLINE.plusMillis(1));
+            busyReleased.countDown();
+        } finally {
+            busyReleased.countDown();
+            executor.shutdown();
+        }
+
+        // then
+        assertNothingSaved(systemDesignInterview, member, 6);
+        assertAll(
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
+                () -> assertThat(stateStore.find(interviewIdOf(systemDesignInterview), 2))
+                        .contains(InterviewProceedState.LLM_FAILED)
+        );
+    }
+
+    @Test
+    void 마감을_넘기면_흐름과_기다린_시간을_ERROR로_한_줄_남긴다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+        Logger workerLogger = (Logger) LoggerFactory.getLogger(SystemDesignAnswerAsyncService.class);
+        ListAppender<ILoggingEvent> workerLogs = new ListAppender<>();
+        workerLogs.start();
+        workerLogger.addAppender(workerLogs);
+        try {
+            // when
+            clock.advance(DEADLINE.plusMillis(1));
+            executor.runAll();
+
+            // then
+            assertThat(workerLogs.list.stream()
+                    .filter(event -> event.getLevel() == Level.ERROR)
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .toList())
+                    .singleElement()
+                    .satisfies(message -> assertThat(message).contains("flow: " + FLOW,
+                            "interviewId: " + interviewIdOf(systemDesignInterview), "questionOrder: 2",
+                            "waitedMillis: " + DEADLINE.plusMillis(1).toMillis()));
+        } finally {
+            workerLogger.detachAppender(workerLogs);
+        }
+    }
+
+    // 큐 대기는 폴링 시간과 상태 TTL을 먹지만 LLM 호출 시간에는 들지 않는다. 워커가 시작할 때 기다린 시간을 흐름 태그로 남긴다.
+    @Test
+    void 큐에서_기다린_시간을_흐름_태그로_잰다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        given(systemDesignAnswerBedrockClient.evaluateAnswer(draft.answerCommand()))
+                .willReturn(new SystemDesignAnswerEvaluation(A, "단축 키 충돌 처리가 분명해요.", "다듬은 3번 질문이에요."));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+
+        // when
+        clock.advance(Duration.ofSeconds(2));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> assertThat(meterRegistry.get(QUEUE_WAIT_METRIC).tag(FLOW_TAG, FLOW).timer()
+                        .totalTime(TimeUnit.MILLISECONDS)).isEqualTo(2_000),
+                () -> assertThat(meterRegistry.get(QUEUE_WAIT_METRIC).tag(FLOW_TAG, FLOW).timer().count()).isOne()
         );
     }
 
@@ -416,7 +610,11 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         rejectingService.submit(draft, proceedLock.acquire(member.getId()));
 
         // then
-        assertThat(readFailCount(interviewIdOf(systemDesignInterview), 2)).isEqualTo("1");
+        assertAll(
+                () -> assertThat(readFailCount(interviewIdOf(systemDesignInterview), 2)).isEqualTo("1"),
+                () -> assertThat(readFailCauseCount(interviewIdOf(systemDesignInterview), 2,
+                        ProceedFailureCause.REJECTED)).isEqualTo("1")
+        );
     }
 
     @Test
@@ -531,12 +729,25 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
 
     private SystemDesignAnswerAsyncService assemble(ThreadPoolTaskExecutor executor) {
         return new SystemDesignAnswerAsyncService(answerService, systemDesignAnswerBedrockClient, stateStore,
-                failureCounter, proceedLock, executor);
+                failureCounter, proceedLock, executor, clock, meterRegistry);
     }
 
     private String readFailCount(Long interviewId, int questionOrder) {
         return (String) redissonClient.getBucket(SystemDesignProceedFailureCounter.createKey(interviewId,
                 questionOrder), StringCodec.INSTANCE).get();
+    }
+
+    private String readFailCauseCount(Long interviewId, int questionOrder, ProceedFailureCause cause) {
+        return (String) redissonClient.getBucket(SystemDesignProceedFailureCounter.createCauseKey(interviewId,
+                questionOrder, cause), StringCodec.INSTANCE).get();
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(CONCURRENT_TASK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private List<String> repeatedFailureMessages() {

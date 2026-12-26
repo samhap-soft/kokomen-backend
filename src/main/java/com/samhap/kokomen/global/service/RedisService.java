@@ -150,4 +150,9 @@ public class RedisService {
     public void deleteKey(String key) {
         redissonClient.getKeys().delete(key);
     }
+
+    // 여러 키를 명령 하나(DEL)로 지운다.
+    public void deleteKeys(String... keys) {
+        redissonClient.getKeys().delete(keys);
+    }
 }

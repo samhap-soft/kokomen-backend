@@ -1,6 +1,7 @@
 package com.samhap.kokomen.interview.service.infra;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.startsWith;
@@ -9,18 +10,25 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.answer.domain.Answer;
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.answer.repository.AnswerRepository;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.fixture.answer.AnswerFixtureBuilder;
+import com.samhap.kokomen.global.config.AsyncConfig;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
+import com.samhap.kokomen.global.fixture.async.ManualTaskExecutor;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.interview.BedrockResponseFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.time.MutableClock;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.Interview;
@@ -42,11 +50,16 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.task.TaskRejectedException;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
 
@@ -75,6 +88,13 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
     @Autowired
     private CodeReviewRaceTestSupport raceTestSupport;
 
+    private static final String FLOW_TAG = "flow";
+    private static final String DEADLINE_EXPIRED_METRIC = "bedrock_flow_deadline_expired";
+    private static final String REJECTED_METRIC = "bedrock_flow_rejected";
+    private static final Duration DEADLINE = AsyncConfig.BEDROCK_FLOW_START_DEADLINE;
+
+    private final MutableClock clock = new MutableClock();
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
     private InterviewProceedBedrockFlowAsyncService asyncService;
 
     /**
@@ -84,9 +104,7 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
      */
     @BeforeEach
     void setUpAsyncService() {
-        asyncService = new InterviewProceedBedrockFlowAsyncService(interviewProceedService, questionService,
-                tokenFacadeService, interviewProceedBedrockClient, answerFeedbackBedrockClient, redisService,
-                new CallerRunsTaskExecutor());
+        asyncService = assemble(new CallerRunsTaskExecutor());
         given(answerFeedbackBedrockClient.requestAnswerFeedback(any(), any())).willReturn("답변 피드백입니다.");
     }
 
@@ -228,6 +246,149 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         );
     }
 
+    // 요청이 몰려 제출 뒤 시작 마감 안에 시작하지 못한 답변 처리는 LLM을 부르지 않고 LLM_FAILED로 끝낸다. 진행 결과를 저장하지 않고
+    // 토큰도 그대로이며, 진행 락은 워커가 한 번 푼다.
+    @Test
+    void 마감을_넘겨_시작한_답변_처리는_LLM을_부르지_않고_LLM_FAILED로_끝나고_락을_푼다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId());
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue);
+
+        // when
+        clock.advance(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(redisService.get(lockKey, String.class)).isEmpty(),
+                () -> assertThat(questionRepository.countByInterview(interview)).isEqualTo(2),
+                () -> assertThat(readFreeTokenCount(member)).isOne(),
+                () -> assertThat(meterRegistry.get(DEADLINE_EXPIRED_METRIC).tag(FLOW_TAG, "interview").counter()
+                        .count()).isOne()
+        );
+    }
+
+    // 답변 피드백도 같은 실행기에 내므로 같은 시작 마감을 쓴다. 마감 안에 시작하지 못한 피드백은 LLM 없이 치우고 ERROR와 지표를 남긴다.
+    // 그 답변의 피드백은 결과 화면에서 빈다(다시 시도하는 경로가 없다).
+    @Test
+    void 마감을_넘겨_시작한_답변_피드백은_LLM을_부르지_않고_ERROR와_지표를_남긴다() {
+        // given
+        given(interviewProceedBedrockClient.requestToBedrock(any()))
+                .willReturn(BedrockResponseFixtureBuilder.builder().buildProceed());
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(),
+                InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId()),
+                UUID.randomUUID().toString());
+        // 답변 처리는 바로 시작해 저장하고, 피드백 작업을 같은 실행기에 낸다.
+        executor.runNext();
+        Logger workerLogger = (Logger) LoggerFactory.getLogger(InterviewProceedBedrockFlowAsyncService.class);
+        ListAppender<ILoggingEvent> workerLogs = new ListAppender<>();
+        workerLogs.start();
+        workerLogger.addAppender(workerLogs);
+        try {
+            // when
+            clock.advance(DEADLINE.plusMillis(1));
+            executor.runAll();
+
+            // then
+            Answer answer = answerRepository.findByQuestionId(curQuestion.getId()).orElseThrow();
+            assertAll(
+                    () -> verify(answerFeedbackBedrockClient, never()).requestAnswerFeedback(any(), any()),
+                    () -> assertThat(answer.getFeedback()).isNull(),
+                    () -> assertThat(readProceedState(interview, curQuestion))
+                            .isEqualTo(InterviewProceedState.COMPLETED),
+                    () -> assertThat(meterRegistry.get(DEADLINE_EXPIRED_METRIC).tag(FLOW_TAG, "answer-feedback")
+                            .counter().count()).isOne(),
+                    () -> assertThat(workerLogs.list.stream()
+                            .filter(event -> event.getLevel() == Level.ERROR)
+                            .map(ILoggingEvent::getFormattedMessage)
+                            .toList())
+                            .singleElement()
+                            .satisfies(message -> assertThat(message).contains("flow: answer-feedback",
+                                    "answerId: " + answer.getId(),
+                                    "waitedMillis: " + DEADLINE.plusMillis(1).toMillis()))
+            );
+        } finally {
+            workerLogger.detachAppender(workerLogs);
+        }
+    }
+
+    // 경계: 기다린 시간이 정확히 시작 마감이면 마감 안이다(넘었을 때만 끊는다).
+    @Test
+    void 마감까지만_기다린_답변_처리는_그대로_LLM을_부른다() {
+        // given
+        given(interviewProceedBedrockClient.requestToBedrock(any()))
+                .willReturn(BedrockResponseFixtureBuilder.builder().buildProceed());
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(),
+                InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId()),
+                UUID.randomUUID().toString());
+
+        // when
+        clock.advance(DEADLINE);
+        executor.runNext();
+
+        // then
+        assertAll(
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.COMPLETED),
+                () -> assertThat(questionRepository.countByInterview(interview)).isEqualTo(3),
+                () -> assertThat(readFreeTokenCount(member)).isZero()
+        );
+    }
+
+    // 큐가 가득 차 실행기가 거절하면 LLM_FAILED를 쓰고 진행 락을 푼 뒤 거절을 다시 던진다(파사드가 받아 204로 답한다).
+    @Test
+    void 실행기가_거절하면_LLM_FAILED를_쓰고_락을_풀고_거절을_다시_던진다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId());
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        InterviewProceedBedrockFlowAsyncService rejecting = assemble(new ThreadPoolTaskExecutor() {
+            @Override
+            public void execute(Runnable task) {
+                throw new TaskRejectedException("큐가 가득 찼어요.");
+            }
+        });
+
+        // when & then
+        assertThatThrownBy(() -> rejecting.proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue))
+                .isInstanceOf(TaskRejectedException.class);
+        assertAll(
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(redisService.get(lockKey, String.class)).isEmpty(),
+                () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
+                () -> assertThat(meterRegistry.get(REJECTED_METRIC).tag(FLOW_TAG, "interview").counter().count())
+                        .isOne()
+        );
+    }
+
+    private InterviewProceedBedrockFlowAsyncService assemble(ThreadPoolTaskExecutor executor) {
+        return new InterviewProceedBedrockFlowAsyncService(interviewProceedService, questionService,
+                tokenFacadeService, interviewProceedBedrockClient, answerFeedbackBedrockClient, redisService, executor,
+                clock, meterRegistry);
+    }
+
     private InterviewProceedState proceed(Member member, Question curQuestion) {
         Interview interview = curQuestion.getInterview();
         asyncService.proceedInterviewByBedrockFlowAsync(member.getId(),
@@ -239,6 +400,11 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         return redisService.get(proceedStateKey, String.class)
                 .map(InterviewProceedState::valueOf)
                 .orElseThrow();
+    }
+
+    private InterviewProceedState readProceedState(Interview interview, Question curQuestion) {
+        return redisService.get(InterviewProceedFacadeService.createInterviewProceedStateKey(interview.getId(),
+                curQuestion.getId()), String.class).map(InterviewProceedState::valueOf).orElseThrow();
     }
 
     private Member saveMemberWithTokens(int freeTokenCount) {

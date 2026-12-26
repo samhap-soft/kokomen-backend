@@ -10,6 +10,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.interview.domain.ProceedFailureCause;
 import java.time.Duration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,18 +54,33 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
         );
     }
 
+    // 반복 실패 알림은 같은 단계가 결정적으로 거듭 실패하는 것(출력 잘림 반복)을 알아채려는 것이다. 요청이 몰려 시작 마감을 넘긴 실패와
+    // 섞여도 가를 수 있게, 세 번째 연속 실패 로그에 원인별 횟수를 함께 남긴다.
+    @Test
+    void 세_번째_연속_실패_로그에_실패_원인이_함께_남는다() {
+        // when
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.DEADLINE);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.DEADLINE);
+
+        // then
+        assertThat(counterLogs.list).filteredOn(event -> event.getLevel() == Level.ERROR)
+                .singleElement().satisfies(event -> assertThat(event.getFormattedMessage())
+                        .contains("failCount: 3", "LLM=1", "REJECTED=0", "DEADLINE=2"));
+    }
+
     // 실패할 때마다 TTL을 다시 거는지(마지막 실패 기준) 보려고 첫 실패 뒤 TTL을 1분으로 줄여 둔다.
     @Test
     void 실패마다_횟수가_오르고_마지막_실패부터_1시간_뒤_만료되며_세_번째부터_반복_실패_ERROR를_남긴다() {
         // given
         String key = CodeReviewProceedFailureCounter.createKey(INTERVIEW_ID, STEP);
-        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
         redissonClient.getBucket(key, StringCodec.INSTANCE).expire(Duration.ofMinutes(1));
 
         // when
-        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
         long errorsAfterTwo = errorCount();
-        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
 
         // then
         assertAll(
@@ -81,7 +97,7 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
     @Test
     void 성공하면_횟수를_지운다() {
         // given
-        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID);
+        failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID, ProceedFailureCause.LLM);
 
         // when
         failureCounter.clear(INTERVIEW_ID, STEP);
@@ -101,7 +117,8 @@ class CodeReviewProceedFailureCounterTest extends BaseTest {
 
         // when & then
         assertAll(
-                () -> assertThatCode(() -> failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID))
+                () -> assertThatCode(() -> failureCounter.recordFailure(INTERVIEW_ID, STEP, MEMBER_ID,
+                        ProceedFailureCause.LLM))
                         .doesNotThrowAnyException(),
                 () -> assertThatCode(() -> failureCounter.clear(INTERVIEW_ID, STEP)).doesNotThrowAnyException(),
                 () -> assertThat(counterLogs.list).isNotEmpty()

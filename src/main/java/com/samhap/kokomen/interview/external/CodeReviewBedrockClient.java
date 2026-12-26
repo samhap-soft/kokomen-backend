@@ -42,9 +42,10 @@ public class CodeReviewBedrockClient {
 
     /**
      * 시스템 설계 답변 채점과 같은 converse 빈(소켓 70초, 전체 호출 85초, 2회 시도, 최대 연결 100)을 받는다. 리뷰 평가는 30초,
-     * 마지막 답변은 90초 폴링이라 시스템 설계 L2·L3와 같은 상한이 맞는다. 공용 converse 빈(@Primary)은 소켓 60초에 SDK 기본 재시도(최대
-     * 4회)라 생성이 60초를 넘으면 같은 평가를 네 번 과금한다. 레포에 lombok.config가 없어 명시적 생성자의 파라미터에 @Qualifier를 붙인다.
-     * 빠지면 공용 빈이 조용히 주입된다(CodeReviewBedrockWiringTest가 고정한다).
+     * 마지막 답변은 90초 폴링이라 시스템 설계 L2·L3와 같은 상한이 맞는다. 전체 호출 상한은 호출이 시작될 때부터 재므로, 워커는 제출 뒤 시작
+     * 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE, 5초) 안에 시작한 평가만 이 클라이언트로 부른다. 공용 converse 빈(@Primary)은
+     * 소켓 60초에 SDK 기본 재시도(최대 4회)라 생성이 60초를 넘으면 같은 평가를 네 번 과금한다. 레포에 lombok.config가 없어 명시적 생성자의
+     * 파라미터에 @Qualifier를 붙인다. 빠지면 공용 빈이 조용히 주입된다(CodeReviewBedrockWiringTest가 고정한다).
      */
     public CodeReviewBedrockClient(
             @Qualifier("systemDesignAnswerBedrockConverseClient") BedrockConverseClient converseClient,

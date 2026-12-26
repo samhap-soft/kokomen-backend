@@ -14,14 +14,25 @@ import com.samhap.kokomen.interview.tool.InterviewProceedResult;
 import com.samhap.kokomen.interview.tool.InterviewProceedState;
 import com.samhap.kokomen.interview.tool.QuestionAndAnswers;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import io.micrometer.core.instrument.MeterRegistry;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 
+/**
+ * 기존 면접(V2) 답변 처리 워커. 요청 스레드가 진행 상태를 LLM_PENDING으로 두고 작업을 맡기면, 워커가 트랜잭션 밖에서 LLM을 부르고 진행
+ * 결과를 저장(회원은 같은 트랜잭션에서 답변 토큰 차감)한 뒤 COMPLETED를 쓴다. 이어지는 질문이면 답변 피드백 작업을 같은 실행기에 다시 낸다.
+ *
+ * <p>답변 처리와 피드백 모두 제출 시각부터 시작 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE) 안에 시작하지 못하면 LLM을 부르지 않는다.
+ * 답변 처리는 LLM_FAILED로 끝내 다시 내게 하고, 피드백은 ERROR만 남기고 치운다(그 답변의 피드백은 빈다).
+ */
 @Slf4j
 @Service
 public class InterviewProceedBedrockFlowAsyncService {
@@ -33,6 +44,8 @@ public class InterviewProceedBedrockFlowAsyncService {
     private final AnswerFeedbackBedrockClient answerFeedbackBedrockClient;
     private final RedisService redisService;
     private final ThreadPoolTaskExecutor executor;
+    private final BedrockFlowStartDeadline proceedStartDeadline;
+    private final BedrockFlowStartDeadline feedbackStartDeadline;
 
     public InterviewProceedBedrockFlowAsyncService(
             InterviewProceedService interviewProceedService,
@@ -42,7 +55,9 @@ public class InterviewProceedBedrockFlowAsyncService {
             AnswerFeedbackBedrockClient answerFeedbackBedrockClient,
             RedisService redisService,
             @Qualifier("bedrockFlowCallbackExecutor")
-            ThreadPoolTaskExecutor bedrockFlowCallbackExecutor) {
+            ThreadPoolTaskExecutor bedrockFlowCallbackExecutor,
+            Clock clock,
+            MeterRegistry meterRegistry) {
         this.interviewProceedService = interviewProceedService;
         this.questionService = questionService;
         this.tokenFacadeService = tokenFacadeService;
@@ -50,6 +65,10 @@ public class InterviewProceedBedrockFlowAsyncService {
         this.answerFeedbackBedrockClient = answerFeedbackBedrockClient;
         this.redisService = redisService;
         this.executor = bedrockFlowCallbackExecutor;
+        this.proceedStartDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
+                BedrockFlowStartDeadline.INTERVIEW_FLOW);
+        this.feedbackStartDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
+                BedrockFlowStartDeadline.ANSWER_FEEDBACK_FLOW);
     }
 
     public void proceedInterviewByBedrockFlowAsync(Long memberId, QuestionAndAnswers questionAndAnswers,
@@ -62,10 +81,14 @@ public class InterviewProceedBedrockFlowAsyncService {
                 Duration.ofSeconds(300));
 
         try {
+            Instant submittedAt = proceedStartDeadline.submittedAt();
             executor.execute(() -> processBedrockProceed(memberId, questionAndAnswers, interviewId, lockKey, lockValue,
-                    interviewProceedStateKey, mdcContext));
+                    interviewProceedStateKey, mdcContext, submittedAt));
         } catch (Exception e) {
             log.error("Bedrock 비동기 작업 제출 실패 - {}", interviewProceedStateKey, e);
+            if (e instanceof TaskRejectedException) {
+                proceedStartDeadline.recordRejected();
+            }
             redisService.setValue(interviewProceedStateKey, InterviewProceedState.LLM_FAILED.name(),
                     Duration.ofSeconds(300));
             redisService.releaseLockSafely(lockKey, lockValue);
@@ -75,9 +98,18 @@ public class InterviewProceedBedrockFlowAsyncService {
 
     private void processBedrockProceed(Long memberId, QuestionAndAnswers questionAndAnswers, Long interviewId,
                                        String lockKey, String lockValue, String interviewProceedStateKey,
-                                       Map<String, String> mdcContext) {
+                                       Map<String, String> mdcContext, Instant submittedAt) {
         try {
             setMdcContext(mdcContext);
+            Duration waited = proceedStartDeadline.recordStart(submittedAt);
+            if (proceedStartDeadline.isExpired(waited)) {
+                log.error("Bedrock 답변 처리 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, "
+                                + "interviewProceedStateKey: {}, waitedMillis: {}", proceedStartDeadline.flow(),
+                        interviewId, interviewProceedStateKey, waited.toMillis());
+                redisService.setValue(interviewProceedStateKey, InterviewProceedState.LLM_FAILED.name(),
+                        Duration.ofSeconds(300));
+                return;
+            }
             BedrockConverseResponse llmResponse = interviewProceedBedrockClient.requestToBedrock(questionAndAnswers);
             log.info("Bedrock 응답 받음 interviewProceedStateKey={}", interviewProceedStateKey);
 
@@ -154,9 +186,16 @@ public class InterviewProceedBedrockFlowAsyncService {
                                                    Map<String, String> mdcContext,
                                                    AnswerRank curAnswerRank, Long curAnswerId) {
         try {
+            Instant submittedAt = feedbackStartDeadline.submittedAt();
             executor.execute(() -> {
                 try {
                     setMdcContext(mdcContext);
+                    Duration waited = feedbackStartDeadline.recordStart(submittedAt);
+                    if (feedbackStartDeadline.isExpired(waited)) {
+                        log.error("답변 피드백 시작 마감 초과로 LLM 없이 건너뜀 - flow: {}, answerId: {}, waitedMillis: {}",
+                                feedbackStartDeadline.flow(), curAnswerId, waited.toMillis());
+                        return;
+                    }
                     String feedback = answerFeedbackBedrockClient.requestAnswerFeedback(questionAndAnswers, curAnswerRank);
                     interviewProceedService.saveAnswerFeedback(curAnswerId, feedback);
                 } catch (Exception e) {
@@ -167,6 +206,9 @@ public class InterviewProceedBedrockFlowAsyncService {
             });
         } catch (Exception e) {
             log.error("답변 피드백 비동기 작업 제출 실패 curAnswerId={}", curAnswerId, e);
+            if (e instanceof TaskRejectedException) {
+                feedbackStartDeadline.recordRejected();
+            }
         }
     }
 
