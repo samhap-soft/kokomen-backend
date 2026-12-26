@@ -2,6 +2,7 @@ package com.samhap.kokomen.interview.service.systemdesign;
 
 import static com.samhap.kokomen.interview.domain.systemdesign.SystemDesignErrorMessage.INTERVIEW_NOT_FOUND;
 
+import com.samhap.kokomen.global.annotation.DistributedLock;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignInterview;
@@ -102,10 +103,11 @@ public class SystemDesignRequirementQuestionService {
     }
 
     /**
-     * LLM 호出 뒤 단계와 개수를 다시 확인하고, 최종 답을 정해 역질문 행을 저장한 뒤 토큰을 차감한다. 차감 전에 실패하면 아무것도 남지
-     * 않는다(차감 뒤 이 트랜잭션의 커밋 자체가 실패하는 경우는 chargeRequirementQuestionToken에 적었다).
+     * LLM 호출 뒤 단계와 개수를 다시 확인하고, 최종 답을 정해 역질문 행을 저장한 뒤 같은 트랜잭션에서 토큰을 차감한다. 이 회원의 토큰
+     * 락을 트랜잭션보다 먼저 잡고 커밋 뒤에 풀어, 어디서 실패하든(커밋 실패 포함) 역질문도 차감도 남지 않는다.
      * 재시도로 준비한 역질문은 저장하지 않는다(파사드가 LLM을 부르지 않고 직전 응답을 그대로 준다).
      */
+    @DistributedLock(prefix = TokenFacadeService.TOKEN_LOCK_PREFIX, key = "#draft.memberId()")
     @Transactional
     public SystemDesignRequirementAnswerResponse save(RequirementQuestionDraft draft,
                                                       SystemDesignRequirementAnswerResult result) {
@@ -123,22 +125,21 @@ public class SystemDesignRequirementQuestionService {
                 new SystemDesignRequirementQuestion(systemDesignInterview, savedCount + 1, draft.content(),
                         result.answer(), result.askedRequirementCodes(), result.answerType(),
                         result.requirementItems()));
+        entityManager.flush();
         chargeRequirementQuestionToken(draft.memberId());
         return SystemDesignRequirementAnswerResponse.from(requirementQuestion);
     }
 
     /**
-     * useTokens는 REQUIRES_NEW라 호출하는 즉시 따로 커밋되어, 이후 이 트랜잭션이 롤백돼도 돌아오지 않는다. 그래서 역질문 저장을 flush로
-     * 먼저 실행해 저장에 실패한 역질문에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 역질문도 함께 롤백된다.
-     * 이 트랜잭션은 회원 행을 고치지 않으므로 답변 차감(SystemDesignAnswerService)의 회원 행 락 순서 문제가 없다.
+     * 역질문 저장과 같은 트랜잭션에서 차감한다. 저장 메서드가 트랜잭션보다 먼저 토큰 락을 잡았으므로 여기서는 락을 기다리지 않는다. 저장이나
+     * 커밋이 실패한 역질문에는 과금되지 않고, 토큰이 모자라 차감이 실패하면 저장한 역질문도 함께 롤백된다. 이 트랜잭션은 회원 행을 고치지
+     * 않는다.
      *
-     * <p>차감이 먼저 커밋되므로, 그 뒤 이 트랜잭션의 커밋이 실패하면(DB 연결 끊김 등) 역질문은 남지 않고 토큰만 빠진다. 답변 차감과
-     * 같은 한계다. 또 7개 보유는 준비할 때 한 번 보고 차감은 1개만 확인하므로, LLM을 기다리는 동안 진행 락 밖의 다른 차감(이력서
-     * 분석, 기존 음성 면접의 음성 비용)이 토큰을 쓰면 차감 뒤 6개보다 적게 남을 수 있다. 시작할 때의 6개 확인도 같다.
+     * <p>7개 보유는 준비할 때 한 번 보고 차감은 1개만 확인하므로, LLM을 기다리는 동안 진행 락 밖의 다른 차감(이력서 분석, 기존 음성 면접의
+     * 음성 비용)이 토큰을 쓰면 차감 뒤 6개보다 적게 남을 수 있다. 시작할 때의 6개 확인도 같다.
      */
     private void chargeRequirementQuestionToken(Long memberId) {
-        entityManager.flush();
-        tokenFacadeService.useTokens(memberId, InterviewMode.REQUIREMENT_QUESTION_TOKEN_COST);
+        tokenFacadeService.useTokensInCurrentTransaction(memberId, InterviewMode.REQUIREMENT_QUESTION_TOKEN_COST);
     }
 
     /**

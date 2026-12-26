@@ -12,9 +12,11 @@ import static org.mockito.Mockito.when;
 import com.samhap.kokomen.admin.service.dto.AdminCancelPaymentRequest;
 import com.samhap.kokomen.admin.service.dto.AdminPaymentPageResponse;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.aop.DistributedLockAspect;
 import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.NotFoundException;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.payment.TosspaymentsPaymentFixtureBuilder;
 import com.samhap.kokomen.global.fixture.payment.TosspaymentsPaymentResultFixtureBuilder;
@@ -33,6 +35,7 @@ import com.samhap.kokomen.payment.external.dto.TosspaymentsCancel;
 import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
 import com.samhap.kokomen.payment.repository.TosspaymentsPaymentRepository;
 import com.samhap.kokomen.payment.repository.TosspaymentsPaymentResultRepository;
+import com.samhap.kokomen.payment.service.PaymentFacadeService;
 import com.samhap.kokomen.token.domain.RefundReasonCode;
 import com.samhap.kokomen.token.domain.TokenPurchase;
 import com.samhap.kokomen.token.domain.TokenPurchaseState;
@@ -74,6 +77,9 @@ class AdminPaymentServiceTest extends BaseTest {
 
     @Autowired
     private TokenPurchaseRepository tokenPurchaseRepository;
+
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     @Test
     void 전체_결제목록을_조회한다() {
@@ -262,6 +268,59 @@ class AdminPaymentServiceTest extends BaseTest {
         assertThat(refundedTokenPurchase.getRemainingCount()).isZero();
         assertThat(refundedTokenPurchase.getRefundReasonCode()).isEqualTo(RefundReasonCode.OTHER);
         assertThat(refundedTokenPurchase.getRefundReasonText()).isEqualTo("[관리자 취소] 테스트 환불");
+        assertThat(tokenRepository.findByMemberIdAndType(buyer.getId(), TokenType.PAID).orElseThrow().getTokenCount())
+                .isZero();
+    }
+
+    // 결제 락은 토스 취소를 감싼다. 취소를 마친 뒤 결제 락 해제만 실패해도(응답 유실) 이미 돈은 돌려줬으므로 토큰 회수를 이어 간다. 해제
+    // 실패가 예외로 올라가면 토큰 회수가 롤백되어, 결제는 취소됐는데 유료 토큰과 구매 내역이 남고 다시 환불하면 400이다.
+    @Test
+    void 환불_중_결제_락_해제가_실패해도_구매가_환불되고_유료_토큰이_준다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        adminRepository.save(new Admin(member));
+        Member buyer = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(buyer.getId())
+                .type(TokenType.PAID)
+                .tokenCount(10)
+                .build());
+        TokenPurchase tokenPurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(buyer.getId())
+                .paymentKey("payment_key_release")
+                .orderId("order_release")
+                .count(10)
+                .remainingCount(10)
+                .state(TokenPurchaseState.REFUNDABLE)
+                .build());
+        TosspaymentsPayment payment = tosspaymentsPaymentRepository.save(
+                TosspaymentsPaymentFixtureBuilder.builder()
+                        .paymentKey("payment_key_release")
+                        .orderId("order_release")
+                        .memberId(buyer.getId())
+                        .build()
+        );
+        payment.updateState(PaymentState.COMPLETED);
+        tosspaymentsPaymentRepository.save(payment);
+        tosspaymentsPaymentResultRepository.save(
+                TosspaymentsPaymentResultFixtureBuilder.builder()
+                        .tosspaymentsPayment(payment)
+                        .tosspaymentsStatus(TosspaymentsStatus.DONE)
+                        .build()
+        );
+        when(tosspaymentsClient.cancelPayment(any(), any(), any())).thenReturn(createCancelResponse(payment));
+        raceTestSupport.failLockReleaseOnce(DistributedLockAspect.createLockKey(
+                PaymentFacadeService.PAYMENT_LOCK_PREFIX, "payment_key_release"));
+
+        // when
+        adminPaymentService.cancelPayment(payment.getId(), new AdminCancelPaymentRequest("테스트 환불"),
+                new MemberAuth(member.getId()));
+
+        // then
+        assertThat(tosspaymentsPaymentRepository.findById(payment.getId()).orElseThrow().getState())
+                .isEqualTo(PaymentState.CANCELED);
+        assertThat(tokenPurchaseRepository.findById(tokenPurchase.getId()).orElseThrow().getState())
+                .isEqualTo(TokenPurchaseState.REFUNDED);
         assertThat(tokenRepository.findByMemberIdAndType(buyer.getId(), TokenType.PAID).orElseThrow().getTokenCount())
                 .isZero();
     }

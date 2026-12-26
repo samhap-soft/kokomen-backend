@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.service;
 import static com.samhap.kokomen.interview.domain.systemdesign.SystemDesignErrorMessage.REQUIREMENT_ANSWER_FAILED;
 
 import com.samhap.kokomen.global.dto.MemberAuth;
+import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignAnswer;
@@ -66,7 +67,7 @@ public class SystemDesignInterviewFacadeService {
      * LLM 호출(트랜잭션 밖) → 저장과 토큰 차감. 락 안의 준비가 응답을 받지 못해 다시 보낸 직전 역질문(60초 안, 같은 내용)으로 보면
      * LLM을 부르지 않고 새로 저장하지 않으며 직전 행의 응답을 그대로 준다(차감 없음). 락은 finally 한 곳에서 풀고, 저장 트랜잭션은
      * 락을 풀기 전에 커밋되므로 다음 요청은 늘어난 개수와 방금 저장한 역질문, 줄어든 토큰을 본다. LLM이 실패하면 저장도 차감도 없다.
-     * 차감은 저장 커밋 직전에 따로 커밋되어, 그 사이(수 ms)에 다시 보낸 요청은 재시도로 보이지 않고 토큰 부족(400)을 받을 수 있다.
+     * 차감은 역질문 저장과 한 트랜잭션으로 커밋되므로, 다시 보낸 요청은 줄어든 토큰과 저장된 역질문을 함께 보거나 둘 다 보지 못한다.
      */
     public SystemDesignRequirementAnswerResponse askRequirementQuestion(Long interviewId,
                                                                         SystemDesignRequirementQuestionRequest request,
@@ -114,9 +115,9 @@ public class SystemDesignInterviewFacadeService {
     /**
      * 사전 검사(소유자 → 끝난 면접 → 요구사항 단계 → 질문 순번) → 답변 길이 → 다이어그램 → 토큰 1개 보유 → 진행 락 → 락 안에서 준비 →
      * 워커 제출 순서다. 상태를 입력과 토큰보다 먼저 봐서, 응답을 받지 못한 마지막 답변을 다시 보내면 마지막 토큰을 썼더라도
-     * 토큰 부족이 아니라 끝난 면접으로 알린다. 다만 차감(REQUIRES_NEW)은 답변 저장이 커밋되기 직전에 따로 커밋되므로, 그 사이(수 ms)에
-     * 다시 보낸 요청은 토큰 부족(400)을 받을 수 있다. 락 안의 준비가 실패하면 여기서 락을 풀고, 워커에 넘긴 뒤에는 워커가 푼다.
-     * 토큰은 워커가 답변 저장에 성공한 뒤에 차감한다.
+     * 토큰 부족이 아니라 끝난 면접으로 알린다. 사전 검사와 토큰 검사는 다른 트랜잭션이라 그 사이에 워커가 답변을 저장할 수 있으므로,
+     * 토큰이 모자라면 상태를 한 번 더 본다({@link #validateEnoughTokens}). 락 안의 준비가 실패하면 여기서 락을 풀고, 워커에 넘긴 뒤에는
+     * 워커가 푼다. 토큰은 워커가 답변을 저장하는 트랜잭션에서 차감한다.
      */
     public void submitAnswer(Long interviewId, Integer questionOrder, SystemDesignAnswerRequest request,
                              MemberAuth memberAuth) {
@@ -124,8 +125,7 @@ public class SystemDesignInterviewFacadeService {
         int currentOrder = systemDesignAnswerService.precheck(interviewId, memberId, questionOrder);
         String content = SystemDesignAnswer.normalizeContent(request.answer());
         SystemDesignDiagram diagram = SystemDesignDiagram.from(request.diagramInput());
-        tokenFacadeService.validateEnoughTokens(memberId, InterviewMode.TEXT.calculateRequiredTokenCountToAnswer(
-                currentOrder < SystemDesignInterview.MAX_QUESTION_COUNT));
+        validateEnoughTokens(interviewId, memberId, questionOrder, currentOrder);
         String lockValue = systemDesignProceedLock.acquire(memberId);
         SystemDesignAnswerDraft draft;
         try {
@@ -135,6 +135,19 @@ public class SystemDesignInterviewFacadeService {
             throw e;
         }
         systemDesignAnswerAsyncService.submit(draft, lockValue);
+    }
+
+    // 사전 검사와 토큰 검사 사이에 워커가 같은 답변을 저장하면 토큰 검사는 줄어든 토큰만 본다. 토큰이 모자라면 새 트랜잭션에서 상태를 다시
+    // 봐 끝난 면접·지금 질문이 아님(409)을 먼저 알리고, 상태가 그대로면 토큰 부족(400)이다. 차감이 답변 저장과 한 커밋이라(SystemDesignAnswerService)
+    // 줄어든 토큰을 본 뒤의 상태 검사는 저장된 답변도 본다. 차감을 따로 커밋하게 바꾸면 이 순서가 깨진다.
+    private void validateEnoughTokens(Long interviewId, Long memberId, Integer questionOrder, int currentOrder) {
+        try {
+            tokenFacadeService.validateEnoughTokens(memberId, InterviewMode.TEXT.calculateRequiredTokenCountToAnswer(
+                    currentOrder < SystemDesignInterview.MAX_QUESTION_COUNT));
+        } catch (BadRequestException e) {
+            systemDesignAnswerService.precheck(interviewId, memberId, questionOrder);
+            throw e;
+        }
     }
 
     // 진행 락을 잡지 않는다. 채점 중에도 결과를 물을 수 있어야 한다.

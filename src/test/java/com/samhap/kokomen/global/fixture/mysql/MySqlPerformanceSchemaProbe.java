@@ -34,6 +34,33 @@ public class MySqlPerformanceSchemaProbe {
     }
 
     /**
+     * 이 테이블의 이 행(LOCK_DATA, 기본 키 값)에 걸린 행 잠금 수. 쥔 잠금과 기다리는 잠금을 모두 센다. 다른 테스트 행은 세지 않는다.
+     *
+     * @param lockData 행 잠금의 LOCK_DATA(기본 키 인덱스면 그 행의 id)
+     */
+    public long countLocks(String tableName, String lockData) {
+        Long count = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*)
+                FROM performance_schema.data_locks
+                WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = ? AND LOCK_TYPE = 'RECORD' AND LOCK_DATA = ?
+                """, Long.class, tableName, lockData);
+        return count == null ? 0 : count;
+    }
+
+    /**
+     * 이 테이블에 잠금 모드(예: S, X)로 쥔 행 잠금이 있는지. LOCK_MODE는 {@code S,REC_NOT_GAP}처럼 범위가 붙으므로 앞부분을 본다.
+     */
+    public boolean hasGrantedLock(String tableName, String lockMode) {
+        Long count = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*)
+                FROM performance_schema.data_locks
+                WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = ? AND LOCK_TYPE = 'RECORD'
+                  AND LOCK_STATUS = 'GRANTED' AND (LOCK_MODE = ? OR LOCK_MODE LIKE CONCAT(?, ',%'))
+                """, Long.class, tableName, lockMode, lockMode);
+        return count != null && count > 0;
+    }
+
+    /**
      * 이 테이블의 행 잠금을 기다리는 트랜잭션이 있는지.
      */
     public boolean hasLockWait(String tableName) {

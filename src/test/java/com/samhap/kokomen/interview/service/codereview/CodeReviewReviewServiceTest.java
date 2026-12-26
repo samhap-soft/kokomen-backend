@@ -370,6 +370,50 @@ class CodeReviewReviewServiceTest extends BaseTest {
         );
     }
 
+    // 차감과 평가 저장은 한 커밋이다. 차감한 뒤 저장의 커밋이 실패하면(연결 끊김, 장애 조치 등) 평가도 차감도 남지 않는다.
+    @Test
+    void 평가_저장이_차감_뒤_커밋에_실패하면_토큰이_그대로다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        ReviewDraft draft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> reviewService.saveEvaluation(draft, CodeReviewEvaluationFixture.review()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.REVIEW),
+                () -> assertThat(reloadComments(interviewId)).noneMatch(CodeReviewComment::isEvaluated),
+                () -> assertThat(readTokenCount(member)).isEqualTo(2)
+        );
+    }
+
+    // 커밋에 실패한 평가를 다시 내 저장하면(워커가 LLM_FAILED를 남기고 사용자가 다시 낸 경우) 그 단계의 토큰은 한 번만 빠진다.
+    @Test
+    void 커밋에_실패한_단계를_다시_저장하면_토큰을_한_번만_차감한다() {
+        // given
+        Member member = saveMember(2);
+        Long interviewId = interviewTestSupport.saveInterview(member).getInterview().getId();
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        ReviewDraft failedDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        assertThatThrownBy(() -> reviewService.saveEvaluation(failedDraft, CodeReviewEvaluationFixture.review()))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        stateTestSupport.markFailed(interviewId, REVIEW_STEP, failedDraft.attemptId());
+
+        // when
+        ReviewDraft retriedDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
+        reviewService.saveEvaluation(retriedDraft, CodeReviewEvaluationFixture.review());
+
+        // then
+        assertAll(
+                () -> assertThat(reloadInterview(interviewId).getStage()).isEqualTo(CodeReviewStage.FOLLOW_UP),
+                () -> assertThat(questionRepository.findByCodeReviewInterviewOrderByQuestionOrderAsc(
+                        reloadInterview(interviewId))).hasSize(1),
+                () -> assertThat(readTokenCount(member)).isOne()
+        );
+    }
+
     // 시도 id로 거르지 못한 앞 평가도(Redis 장애 조치로 새 시도의 기록을 잃어 앞 시도가 지금 시도로 보이는 경우) 저장된 제출본과 맞지
     // 않으면 저장하지 않는다.
     @Test

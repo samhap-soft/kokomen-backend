@@ -3,6 +3,7 @@ package com.samhap.kokomen.interview.service.codereview;
 import static com.samhap.kokomen.interview.domain.codereview.CodeReviewErrorMessage.REVIEW_ALREADY_SUBMITTED;
 import static com.samhap.kokomen.interview.domain.codereview.CodeReviewErrorMessage.REVIEW_NOT_SUBMITTED;
 
+import com.samhap.kokomen.global.annotation.DistributedLock;
 import com.samhap.kokomen.global.exception.ConflictException;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.codereview.CodeReviewComment;
@@ -119,11 +120,12 @@ public class CodeReviewReviewService {
     /**
      * 리뷰 평가를 저장하고 토큰 1개를 차감한다. 준비한 뒤 LLM을 부르는 동안 상태가 바뀌었을 수 있다(진행 락이 다른 제출을 막지만 락은
      * TTL로 풀릴 수 있다). 그래서 면접 행을 잠근 뒤 이 시도가 지금 시도인지 보고, 평가할 제출본인지 다시 본다. 코멘트 판정 → 핵심 포인트
-     * 결과 → 리뷰 등급·피드백과 단계 → 1번 꼬리질문 → 지금 시도인지 한 번 더 → flush → 차감 순서라, 어디서 실패하든 모두 롤백되고 토큰은
-     * 그대로다.
+     * 결과 → 리뷰 등급·피드백과 단계 → 1번 꼬리질문 → 지금 시도인지 한 번 더 → flush → 차감 순서이고 모두 한 트랜잭션이라, 어디서
+     * 실패하든(커밋 실패 포함) 모두 롤백되고 토큰은 그대로다. 이 회원의 토큰 락은 트랜잭션보다 먼저 잡고 커밋 뒤에 푼다.
      *
      * @throws CodeReviewStaleEvaluationException 지금 시도가 아니거나 저장된 제출본이 평가한 제출본과 다르다(낡은 평가)
      */
+    @DistributedLock(prefix = TokenFacadeService.TOKEN_LOCK_PREFIX, key = "#draft.memberId()")
     @Transactional
     public void saveEvaluation(ReviewDraft draft, CodeReviewReviewEvaluation evaluation) {
         CodeReviewInterview codeReviewInterview =
@@ -140,6 +142,7 @@ public class CodeReviewReviewService {
                 evaluation.firstQuestion()));
         stateStore.verifyCurrentAttempt(draft.interviewId(), CodeReviewProceedStateStore.REVIEW_STEP,
                 draft.attemptId());
+        entityManager.flush();
         chargeToken(draft.memberId());
     }
 
@@ -197,14 +200,12 @@ public class CodeReviewReviewService {
     }
 
     /**
-     * useTokens는 REQUIRES_NEW라 호출하는 즉시 따로 커밋되어, 이후 이 트랜잭션이 롤백돼도 돌아오지 않는다. 그래서 저장을 모두 flush로 먼저
-     * 실행해 저장에 실패한 평가에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 평가도 함께 롤백된다(SystemDesignAnswerService와
-     * 같은 순서). 이 트랜잭션이 처음에 잡은 code_review_interview 행 잠금은 토큰 쪽(토큰 락, 토큰·구매 행)이 기다리지 않는 행이라 차감을
-     * 기다리는 동안 쥐고 있어도 서로 기다리지 않는다.
+     * 평가 저장과 같은 트랜잭션에서 차감한다. 저장 메서드가 트랜잭션보다 먼저 토큰 락을 잡았으므로 여기서는 락을 기다리지 않는다. 저장이나
+     * 커밋이 실패한 평가에는 과금되지 않고, 토큰이 모자라 차감이 실패하면 저장한 평가도 함께 롤백된다. 잠금 순서는 code_review_interview 행
+     * (처음 잠금) → 평가 결과(flush) → 토큰 행 → 구매 건이다. 이 트랜잭션은 회원 행을 고치지 않는다.
      */
     private void chargeToken(Long memberId) {
-        entityManager.flush();
-        tokenFacadeService.useTokens(memberId, InterviewMode.ANSWER_TOKEN_COST);
+        tokenFacadeService.useTokensInCurrentTransaction(memberId, InterviewMode.ANSWER_TOKEN_COST);
     }
 
     /**
