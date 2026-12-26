@@ -113,7 +113,8 @@ class CodeReviewLlmMetricsTest {
         );
     }
 
-    // 운영 알림은 Prometheus가 긁어 간 버킷 줄로 센다(출력 90% 초과 = _count − _bucket{le="90.0"}).
+    // 운영 알림은 Prometheus가 긁어 간 버킷 줄로 센다. 출력 90% 초과 = _count − _bucket{le="90.0"}이다. PromQL로 뺄 때는 _bucket에만 le
+    // 레이블이 있으므로 sum by (call_type)이나 ignoring(le)로 레이블을 맞춘다.
     @Test
     void 출력_비율은_Prometheus_버킷_줄에서도_값이_든_구간에_있다() {
         // given
