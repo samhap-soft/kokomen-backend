@@ -59,6 +59,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -357,10 +358,47 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assertAll(
                 () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
                 () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(redissonClient.getBucket(SystemDesignProceedStateStore.createKey(interviewId, 2),
+                        StringCodec.INSTANCE).remainTimeToLive()).isGreaterThan(Duration.ofSeconds(290).toMillis()),
                 () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
                 () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isEqualTo("1"),
                 () -> assertThat(meterRegistry.get(DEADLINE_EXPIRED_METRIC).tag(FLOW_TAG, FLOW).counter().count())
                         .isOne()
+        );
+    }
+
+    /**
+     * 큐에서 진행 락 TTL(5분)보다 오래 기다린 채점은 그사이 락이 풀려 다시 낸 제출이 락을 잡았을 수 있다. 마감으로 끝나는 앞 채점이 상태를
+     * LLM_FAILED로 덮고 실패 횟수를 늘리면, 다시 낸 제출이 채점 중인데 실패로 보이고 그 제출의 연속 실패가 거짓으로 오른다. 진행 락이 아직 이
+     * 제출의 값일 때만 실패를 쓰고 센다. 락 만료와 다시 낸 제출은 락 키를 다른 값으로 바꾸고 상태를 LLM_PENDING으로 두어 흉내 낸다. 다시 낸
+     * 제출 앞의 실패 1번(LLM)은 그대로 남아야 한다.
+     */
+    @Test
+    void 마감을_넘긴_앞_채점은_그사이_다시_낸_제출이_락을_잡았으면_그_상태와_실패_횟수를_건드리지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        Long interviewId = interviewIdOf(systemDesignInterview);
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
+        String retriedLockValue = UUID.randomUUID().toString();
+        redisService.deleteKey(lockKeyOf(member));
+        redisService.acquireLockWithValue(lockKeyOf(member), retriedLockValue, Duration.ofMinutes(5));
+        failureCounter.recordFailure(interviewId, 2, member.getId(), ProceedFailureCause.LLM);
+        stateStore.markPending(interviewId, 2);
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateAnswer(any()),
+                () -> assertThat(stateStore.find(interviewId, 2)).contains(InterviewProceedState.LLM_PENDING),
+                () -> assertThat(readFailCount(interviewId, 2)).isEqualTo("1"),
+                () -> assertThat(readFailCauseCount(interviewId, 2, ProceedFailureCause.DEADLINE)).isNull(),
+                () -> assertThat(redisService.get(lockKeyOf(member), String.class)).contains(retriedLockValue)
         );
     }
 

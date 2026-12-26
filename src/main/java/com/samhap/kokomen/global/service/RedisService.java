@@ -37,6 +37,12 @@ public class RedisService {
             + "if current == ARGV[2] then return 1 end "
             + "return 0";
 
+    // 락 키(KEYS[1])의 값이 기대한 값일 때만 다른 키(KEYS[2])에 값과 만료 시간(밀리초)을 쓴다. 키 두 개를 한 스크립트에서 다루므로
+    // 단일 서버(RedissonConfig)를 전제한다. 클러스터로 바꾸면 두 키의 슬롯이 달라 CROSSSLOT으로 실패한다.
+    private static final String SET_IF_LOCK_HELD_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            + "redis.call('set', KEYS[2], ARGV[2], 'PX', ARGV[3]) return 1 end "
+            + "return 0";
+
     private final RedissonClient redissonClient;
 
     public boolean acquireLock(String lockKey, Duration ttl) {
@@ -80,6 +86,21 @@ public class RedisService {
         Long result = rScript.eval(
                 RScript.Mode.READ_WRITE, COMPARE_AND_SET_SCRIPT, RScript.ReturnType.INTEGER,
                 Collections.singletonList(key), expectedValue, newValue, String.valueOf(ttl.toMillis())
+        );
+        return Long.valueOf(1).equals(result);
+    }
+
+    /**
+     * 락(lockKey)이 아직 lockValue일 때만 key에 value를 ttl로 쓴다. 락을 잡은 요청이 아니면 쓰지 않으므로, 락이 TTL로 풀린 뒤 다른 요청이
+     * 다시 잡았으면 그 요청이 쓴 값을 덮지 않는다. Redisson이 응답을 잃은 EVAL을 다시 보내도 같은 값을 다시 쓸 뿐이다.
+     *
+     * @return 썼으면 true. 락이 없거나 다른 값이면 false
+     */
+    public boolean setValueIfLockHeld(String lockKey, String lockValue, String key, String value, Duration ttl) {
+        RScript rScript = redissonClient.getScript(StringCodec.INSTANCE);
+        Long result = rScript.eval(
+                RScript.Mode.READ_WRITE, SET_IF_LOCK_HELD_SCRIPT, RScript.ReturnType.INTEGER,
+                List.<Object>of(lockKey, key), lockValue, value, String.valueOf(ttl.toMillis())
         );
         return Long.valueOf(1).equals(result);
     }

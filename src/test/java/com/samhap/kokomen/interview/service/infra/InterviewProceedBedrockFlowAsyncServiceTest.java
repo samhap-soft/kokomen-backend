@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.BDDMockito.willAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -20,6 +21,7 @@ import com.samhap.kokomen.answer.repository.AnswerRepository;
 import com.samhap.kokomen.global.BaseTest;
 import com.samhap.kokomen.global.fixture.answer.AnswerFixtureBuilder;
 import com.samhap.kokomen.global.config.AsyncConfig;
+import com.samhap.kokomen.global.dto.ClientIp;
 import com.samhap.kokomen.global.fixture.async.CallerRunsTaskExecutor;
 import com.samhap.kokomen.global.fixture.async.ManualTaskExecutor;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
@@ -52,11 +54,16 @@ import com.samhap.kokomen.token.service.TokenFacadeService;
 import io.micrometer.core.instrument.MockClock;
 import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RScript;
+import org.redisson.client.codec.StringCodec;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.task.TaskRejectedException;
@@ -270,11 +277,97 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         assertAll(
                 () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
                 () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(proceedStateTimeToLive(interview, curQuestion))
+                        .isGreaterThan(Duration.ofSeconds(290).toMillis()),
                 () -> assertThat(redisService.get(lockKey, String.class)).isEmpty(),
                 () -> assertThat(questionRepository.countByInterview(interview)).isEqualTo(2),
                 () -> assertThat(readFreeTokenCount(member)).isOne(),
                 () -> assertThat(meterRegistry.get(DEADLINE_EXPIRED_METRIC).tag(FLOW_TAG, "interview").counter()
                         .count()).isOne()
+        );
+    }
+
+    // 비회원 제출의 진행 락은 회원 id가 아니라 IP 키다. 워커는 넘겨받은 락 키로 이 제출의 락인지 본다.
+    @Test
+    void 비회원의_마감을_넘긴_답변_처리도_이_제출의_락이면_LLM_FAILED를_쓴다() {
+        // given
+        Question curQuestion = saveCurrentQuestion(null, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createGuestInterviewProceedLockKey(new ClientIp("1.2.3.4"));
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(null, createQuestionAndAnswers(interview, curQuestion),
+                interview.getId(), lockKey, lockValue);
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.LLM_FAILED),
+                () -> assertThat(redisService.get(lockKey, String.class)).isEmpty()
+        );
+    }
+
+    /**
+     * 큐에서 진행 락 TTL(5분)보다 오래 기다린 제출은 그사이 락이 풀려 다시 낸 제출(다른 인스턴스일 수 있다)이 락을 잡고 답을 커밋했을 수 있다.
+     * 마감으로 끝나는 앞 제출이 상태를 LLM_FAILED로 덮으면, 폴링은 Redis를 먼저 봐 커밋된 답을 실패로 보이고 다시 내면 400이다. 진행 락이 아직
+     * 이 제출의 값일 때만 실패를 쓴다. 락 만료와 다시 낸 제출은 락 키를 다른 값으로 바꾸고 상태를 COMPLETED로 두어 흉내 낸다.
+     */
+    @Test
+    void 마감을_넘긴_앞_제출은_그사이_다시_낸_제출이_락을_잡았으면_그_상태를_덮지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId());
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue);
+        String retriedLockValue = takeOverLockWithCompletedRetry(lockKey, interview, curQuestion);
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> verify(interviewProceedBedrockClient, never()).requestToBedrock(any()),
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.COMPLETED),
+                () -> assertThat(redisService.get(lockKey, String.class)).contains(retriedLockValue)
+        );
+    }
+
+    // 락을 보며 쓰는 스크립트가 Redis 오류로 실패해도, 일반 실패 경로(무조건 LLM_FAILED)로 넘어가 다시 낸 제출의 상태를 덮지 않는다.
+    @Test
+    void 마감_실패를_락을_보며_쓰다_Redis가_실패해도_다시_낸_제출의_상태를_덮지_않는다() {
+        // given
+        Member member = saveMemberWithTokens(1);
+        Question curQuestion = saveCurrentQuestion(member, InterviewMode.TEXT, 1);
+        Interview interview = curQuestion.getInterview();
+        String lockKey = InterviewProceedFacadeService.createInterviewProceedLockKey(member.getId());
+        String lockValue = UUID.randomUUID().toString();
+        redisService.acquireLockWithValue(lockKey, lockValue, Duration.ofMinutes(5));
+        ManualTaskExecutor executor = new ManualTaskExecutor();
+        assemble(executor).proceedInterviewByBedrockFlowAsync(member.getId(),
+                createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue);
+        String retriedLockValue = takeOverLockWithCompletedRetry(lockKey, interview, curQuestion);
+        AtomicBoolean twoKeyScriptFailed = failTwoKeyScripts();
+
+        // when
+        clock.add(DEADLINE.plusMillis(1));
+        executor.runAll();
+
+        // then
+        assertAll(
+                () -> assertThat(twoKeyScriptFailed).isTrue(),
+                () -> assertThat(readProceedState(interview, curQuestion)).isEqualTo(InterviewProceedState.COMPLETED),
+                () -> assertThat(redisService.get(lockKey, String.class)).contains(retriedLockValue)
         );
     }
 
@@ -401,6 +494,43 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         return redisService.get(proceedStateKey, String.class)
                 .map(InterviewProceedState::valueOf)
                 .orElseThrow();
+    }
+
+    // 앞 제출의 진행 락이 TTL로 풀리고 다시 낸 제출이 락을 잡아 답을 커밋한 상태(COMPLETED)를 만든다. 다시 낸 제출의 락 값을 돌려준다.
+    private String takeOverLockWithCompletedRetry(String lockKey, Interview interview, Question curQuestion) {
+        String retriedLockValue = UUID.randomUUID().toString();
+        redisService.deleteKey(lockKey);
+        redisService.acquireLockWithValue(lockKey, retriedLockValue, Duration.ofMinutes(5));
+        redisService.setValue(InterviewProceedFacadeService.createInterviewProceedStateKey(interview.getId(),
+                curQuestion.getId()), InterviewProceedState.COMPLETED.name(), Duration.ofSeconds(300));
+        return retriedLockValue;
+    }
+
+    // 키 두 개(진행 락, 상태)를 받는 스크립트만 Redis 오류로 실패시킨다. 락 해제처럼 키가 하나인 스크립트는 그대로 돈다. 실패시켰는지 돌려준다.
+    private AtomicBoolean failTwoKeyScripts() {
+        AtomicBoolean failed = new AtomicBoolean();
+        willAnswer(invocation -> {
+            RScript script = (RScript) invocation.callRealMethod();
+            return Proxy.newProxyInstance(RScript.class.getClassLoader(), new Class<?>[]{RScript.class},
+                    (proxy, method, args) -> {
+                        if ("eval".equals(method.getName()) && args != null && args.length > 3
+                                && args[3] instanceof List<?> keys && keys.size() == 2) {
+                            failed.set(true);
+                            throw new org.redisson.client.RedisException("주입한 Redis 오류");
+                        }
+                        try {
+                            return method.invoke(script, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        }).given(redissonClient).getScript(StringCodec.INSTANCE);
+        return failed;
+    }
+
+    private long proceedStateTimeToLive(Interview interview, Question curQuestion) {
+        return redissonClient.getBucket(InterviewProceedFacadeService.createInterviewProceedStateKey(interview.getId(),
+                curQuestion.getId()), StringCodec.INSTANCE).remainTimeToLive();
     }
 
     private InterviewProceedState readProceedState(Interview interview, Question curQuestion) {

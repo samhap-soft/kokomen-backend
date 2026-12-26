@@ -23,7 +23,8 @@ import org.springframework.stereotype.Service;
  * LLM_FAILED를 남길 때마다 그 질문의 연속 실패 횟수를 원인과 함께 세고, 답변을 저장하면 지운다(SystemDesignProceedFailureCounter).
  *
  * <p>제출 시각부터 시작 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE) 안에 워커가 시작하지 못한 채점은 LLM을 부르지 않고 LLM_FAILED로
- * 끝낸다(원인 DEADLINE). 요청이 몰려 큐에 쌓인 채점이 폴링 한도를 넘겨 시작해 LLM을 쓰지 않게 하려는 것이다. 평소에는 큐 대기가 없다.
+ * 끝낸다(원인 DEADLINE). 요청이 몰려 큐에 쌓인 채점이 폴링 한도를 넘겨 시작해 LLM을 쓰지 않게 하려는 것이다. 평소에는 큐 대기가 없다. 그
+ * 실패는 진행 락이 아직 이 제출의 것일 때만 쓰고 세어, 그사이 다시 낸 제출의 상태와 실패 횟수를 건드리지 않는다.
  *
  * <p>draft의 command에는 숨은 요구사항의 답까지 들어 있으므로 로그에는 식별 값만 남긴다.
  */
@@ -90,7 +91,7 @@ public class SystemDesignAnswerAsyncService {
                 log.error("시스템 설계 답변 채점 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, questionOrder: {}, "
                                 + "memberId: {}, waitedMillis: {}", startDeadline.flow(), draft.interviewId(),
                         draft.questionOrder(), draft.memberId(), waited.toMillis());
-                markFailedQuietly(draft, ProceedFailureCause.DEADLINE);
+                markDeadlineFailedQuietly(draft, lockValue);
                 return;
             }
             if (draft.isLast()) {
@@ -120,6 +121,28 @@ public class SystemDesignAnswerAsyncService {
                     draft.interviewId(), draft.questionOrder(), e);
         }
         failureCounter.recordFailure(draft.interviewId(), draft.questionOrder(), draft.memberId(), cause);
+    }
+
+    // 시작 마감을 넘긴 채점은 진행 락이 아직 이 제출의 값일 때만 LLM_FAILED를 쓰고 실패 횟수를 센다(원인 DEADLINE). 큐에서 진행 락 TTL(5분)보다
+    // 오래 기다리는 사이 다시 낸 제출이 락을 잡았으면 그 제출의 상태와 실패 횟수를 건드리지 않는다. 락이 비었으면 쓰지 않는다(이 제출의
+    // LLM_PENDING은 곧 만료되고, 폴링은 상태가 없으면 LLM_FAILED로 본다). 쓰는 도중 Redis 오류면 누구의 상태였는지 몰라 횟수도 세지 않는다.
+    private void markDeadlineFailedQuietly(SystemDesignAnswerDraft draft, String lockValue) {
+        boolean marked;
+        try {
+            marked = stateStore.markFailedIfLockHeld(draft.interviewId(), draft.questionOrder(),
+                    SystemDesignProceedLock.createLockKey(draft.memberId()), lockValue);
+        } catch (RuntimeException e) {
+            log.warn("시스템 설계 답변 채점 시작 마감 실패 상태 기록 실패 - interviewId: {}, questionOrder: {}",
+                    draft.interviewId(), draft.questionOrder(), e);
+            return;
+        }
+        if (!marked) {
+            log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않습니다 - interviewId: {}, questionOrder: {}, "
+                    + "memberId: {}", draft.interviewId(), draft.questionOrder(), draft.memberId());
+            return;
+        }
+        failureCounter.recordFailure(draft.interviewId(), draft.questionOrder(), draft.memberId(),
+                ProceedFailureCause.DEADLINE);
     }
 
     private static void restoreMdc(Map<String, String> mdcContext) {

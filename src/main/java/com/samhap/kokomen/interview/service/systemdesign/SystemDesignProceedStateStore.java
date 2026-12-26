@@ -42,6 +42,16 @@ public class SystemDesignProceedStateStore {
         mark(interviewId, questionOrder, InterviewProceedState.LLM_FAILED);
     }
 
+    /**
+     * 진행 락(lockKey)이 아직 이 제출의 값(lockValue)일 때만 LLM_FAILED를 쓴다. 다시 낸 제출이 락을 잡았으면 그 제출의 상태를 덮지 않는다.
+     *
+     * @return 썼으면 true
+     */
+    public boolean markFailedIfLockHeld(Long interviewId, int questionOrder, String lockKey, String lockValue) {
+        return redisService.setValueIfLockHeld(lockKey, lockValue, createKey(interviewId, questionOrder),
+                InterviewProceedState.LLM_FAILED.name(), TTL);
+    }
+
     private void mark(Long interviewId, int questionOrder, InterviewProceedState state) {
         redisService.setValue(createKey(interviewId, questionOrder), state.name(), TTL);
     }

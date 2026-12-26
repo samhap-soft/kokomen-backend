@@ -29,7 +29,8 @@ import org.springframework.stereotype.Service;
  * 결과를 저장(회원은 같은 트랜잭션에서 답변 토큰 차감)한 뒤 COMPLETED를 쓴다. 이어지는 질문이면 답변 피드백 작업을 같은 실행기에 다시 낸다.
  *
  * <p>답변 처리와 피드백 모두 제출 시각부터 시작 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE) 안에 시작하지 못하면 LLM을 부르지 않는다.
- * 답변 처리는 LLM_FAILED로 끝내 다시 내게 하고, 피드백은 ERROR만 남기고 치운다(그 답변의 피드백은 빈다).
+ * 답변 처리는 LLM_FAILED로 끝내 다시 내게 하고(진행 락이 아직 이 제출의 것일 때만 쓴다), 피드백은 ERROR만 남기고 치운다(그 답변의 피드백은
+ * 빈다).
  */
 @Slf4j
 @Service
@@ -103,8 +104,7 @@ public class InterviewProceedBedrockFlowAsyncService {
                 log.error("Bedrock 답변 처리 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, "
                                 + "interviewProceedStateKey: {}, waitedMillis: {}", proceedStartDeadline.flow(),
                         interviewId, interviewProceedStateKey, waited.toMillis());
-                redisService.setValue(interviewProceedStateKey, InterviewProceedState.LLM_FAILED.name(),
-                        Duration.ofSeconds(300));
+                markDeadlineFailedIfLockHeld(interviewProceedStateKey, lockKey, lockValue);
                 return;
             }
             BedrockConverseResponse llmResponse = interviewProceedBedrockClient.requestToBedrock(questionAndAnswers);
@@ -137,6 +137,23 @@ public class InterviewProceedBedrockFlowAsyncService {
             // 성공/실패 양쪽에서 정확히 한 번만 해제한다.
             redisService.releaseLockSafely(lockKey, lockValue);
             MDC.clear();
+        }
+    }
+
+    // 시작 마감을 넘긴 제출은 진행 락(넘겨받은 락 키, 비회원은 IP 키)이 아직 이 제출의 값일 때만 LLM_FAILED를 쓴다. 큐에서 진행 락 TTL(5분)보다
+    // 오래 기다리는 사이 락이 풀려 다시 낸 제출(다른 인스턴스일 수 있다)이 락을 잡았으면, 그 제출의 상태(LLM_PENDING·COMPLETED)를 덮지
+    // 않는다. 폴링은 Redis 값을 먼저 믿으므로 덮으면 커밋된 답이 실패로 보인다. 락이 비었으면 쓰지 않는다. 이 제출의 LLM_PENDING은 락을 잡은
+    // 뒤에 300초로 써서 곧 만료되고, 상태가 없으면 폴링이 DB로 판정한다. 쓰는 도중 Redis 오류는 WARN만 남기고 일반 실패 경로(무조건
+    // LLM_FAILED)로 넘기지 않는다.
+    private void markDeadlineFailedIfLockHeld(String interviewProceedStateKey, String lockKey, String lockValue) {
+        try {
+            if (!redisService.setValueIfLockHeld(lockKey, lockValue, interviewProceedStateKey,
+                    InterviewProceedState.LLM_FAILED.name(), Duration.ofSeconds(300))) {
+                log.warn("진행 락이 이 제출의 것이 아니라 시작 마감 실패를 기록하지 않습니다 - interviewProceedStateKey: {}",
+                        interviewProceedStateKey);
+            }
+        } catch (RuntimeException e) {
+            log.warn("시작 마감 실패 상태 기록 실패 - interviewProceedStateKey: {}", interviewProceedStateKey, e);
         }
     }
 
