@@ -7,16 +7,25 @@ import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.interview.external.CodeReviewLlmMetrics.Outcome;
 import com.samhap.kokomen.interview.tool.CodeReviewAnswerSignals.Signal;
 import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.MockClock;
 import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.distribution.CountAtBucket;
+import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.prometheusmetrics.PrometheusConfig;
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * 코드 리뷰 LLM 지표는 카디널리티를 묶으려고 태그 키를 call_type, outcome, rank, signal로 한정하고 값도 그 enum 이름만 쓴다. 면접 id·회원
@@ -24,7 +33,7 @@ import org.junit.jupiter.api.Test;
  */
 class CodeReviewLlmMetricsTest {
 
-    private static final Set<String> METER_NAMES = Set.of("code_review_llm_call", "code_review_llm_output_ratio",
+    private static final Set<String> METER_NAMES = Set.of("code_review_llm_call", "code_review_llm_output_percent",
             "code_review_answer_rank", "code_review_answer_signal", "code_review_question_flag");
     private static final Set<String> TAG_KEYS = Set.of("call_type", "outcome", "rank", "signal");
     private static final String HISTOGRAM_SUFFIX = ".histogram";
@@ -46,7 +55,7 @@ class CodeReviewLlmMetricsTest {
             for (Outcome outcome : Outcome.values()) {
                 metrics.recordCall(callType, outcome, Duration.ofSeconds(1));
             }
-            metrics.recordOutputRatio(callType, 0.5);
+            metrics.recordOutputPercent(callType, 50.0);
             metrics.countQuestionFlag(callType);
             for (AnswerRank rank : AnswerRank.values()) {
                 metrics.countAnswerRank(callType, rank);
@@ -71,30 +80,61 @@ class CodeReviewLlmMetricsTest {
         );
     }
 
-    // 알림 규칙(30초 버킷 초과, 출력 0.9 초과)이 버킷 경계에 기대므로 경계를 고정한다.
-    @Test
-    void 호출_시간과_출력_비율은_정한_구간으로_센다() {
+    // 알림 규칙(30초 버킷 초과, 출력 90% 초과)이 버킷 경계에 기대므로 경계와 각 구간에 든 수를 고정한다. 운영의 Prometheus 레지스트리와
+    // 테스트의 Simple 레지스트리 모두 고정 경계 히스토그램이 double 값을 올림한 정수로 구간을 고른다. 경계가 정수(백분율)라 값이 제 구간에
+    // 든다: 경계와 같은 50은 50 이하, 3,277/4,096(80.0049)과 1,843/2,048(89.99)은 80 초과 90 이하, 100은 100 이하다. 누적 수다.
+    @ParameterizedTest
+    @MethodSource("registries")
+    void 호출_시간과_출력_비율은_정한_구간에_센다(MeterRegistry registry) {
         // given
-        SimpleMeterRegistry registry = new SimpleMeterRegistry();
         CodeReviewLlmMetrics metrics = new CodeReviewLlmMetrics(registry);
 
         // when
         metrics.recordCall(CodeReviewCallType.REVIEW, Outcome.SUCCESS, Duration.ofMillis(20_400));
-        metrics.recordOutputRatio(CodeReviewCallType.REVIEW, 0.8);
+        metrics.recordOutputPercent(CodeReviewCallType.REVIEW, 1_024 * 100.0 / 2_048);
+        metrics.recordOutputPercent(CodeReviewCallType.REVIEW, 3_277 * 100.0 / 4_096);
+        metrics.recordOutputPercent(CodeReviewCallType.REVIEW, 1_843 * 100.0 / 2_048);
+        metrics.recordOutputPercent(CodeReviewCallType.REVIEW, 4_096 * 100.0 / 4_096);
 
         // then
         CountAtBucket[] callBuckets = registry.get("code_review_llm_call").tag("call_type", "REVIEW")
                 .tag("outcome", "SUCCESS").timer().takeSnapshot().histogramCounts();
-        CountAtBucket[] ratioBuckets = registry.get("code_review_llm_output_ratio").tag("call_type", "REVIEW")
+        CountAtBucket[] percentBuckets = registry.get("code_review_llm_output_percent").tag("call_type", "REVIEW")
                 .summary().takeSnapshot().histogramCounts();
         assertAll(
                 () -> assertThat(callBuckets).extracting(bucket -> bucket.bucket(TimeUnit.SECONDS))
                         .containsExactly(10.0, 20.0, 30.0, 60.0, 85.0),
                 () -> assertThat(callBuckets).extracting(CountAtBucket::count)
                         .containsExactly(0.0, 0.0, 1.0, 1.0, 1.0),
-                () -> assertThat(ratioBuckets).extracting(CountAtBucket::bucket)
-                        .containsExactly(0.5, 0.8, 0.9, 1.0)
+                () -> assertThat(percentBuckets).extracting(CountAtBucket::bucket)
+                        .containsExactly(50.0, 80.0, 90.0, 100.0),
+                () -> assertThat(percentBuckets).extracting(CountAtBucket::count)
+                        .containsExactly(1.0, 1.0, 3.0, 4.0)
         );
+    }
+
+    // 운영 알림은 Prometheus가 긁어 간 버킷 줄로 센다(출력 90% 초과 = _count − _bucket{le="90.0"}).
+    @Test
+    void 출력_비율은_Prometheus_버킷_줄에서도_값이_든_구간에_있다() {
+        // given
+        PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        CodeReviewLlmMetrics metrics = new CodeReviewLlmMetrics(registry);
+
+        // when
+        metrics.recordOutputPercent(CodeReviewCallType.REVIEW, 80.0);
+
+        // then
+        assertThat(registry.scrape()).contains(
+                "code_review_llm_output_percent_bucket{call_type=\"REVIEW\",le=\"50.0\"} 0",
+                "code_review_llm_output_percent_bucket{call_type=\"REVIEW\",le=\"80.0\"} 1",
+                "code_review_llm_output_percent_bucket{call_type=\"REVIEW\",le=\"90.0\"} 1");
+    }
+
+    private static Stream<Named<MeterRegistry>> registries() {
+        return Stream.of(
+                Named.of("SimpleMeterRegistry", new SimpleMeterRegistry(SimpleConfig.DEFAULT, new MockClock())),
+                Named.of("PrometheusMeterRegistry", new PrometheusMeterRegistry(PrometheusConfig.DEFAULT,
+                        new PrometheusRegistry(), new MockClock())));
     }
 
     private static Iterable<Tag> tagsOf(Meter meter) {

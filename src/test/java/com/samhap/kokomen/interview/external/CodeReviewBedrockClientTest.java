@@ -338,9 +338,9 @@ class CodeReviewBedrockClientTest {
                                 "outputTokenPercent: 80, ", "problemId: 101, ")
                         .endsWith("commentCount: 5")
                         .doesNotContain("questionOrder"),
-                // 출력 비율 지표에는 백분율이 아니라 비율(출력 토큰 / maxTokens)을 남긴다.
-                () -> assertThat(meterRegistry.get("code_review_llm_output_ratio").tag("call_type", "REVIEW").summary()
-                        .totalAmount()).isCloseTo(3_277.0 / 4_096, within(1e-9))
+                // 출력 비율 지표에는 로그(정수로 버린 80)와 달리 버리지 않은 백분율(출력 토큰 × 100 / maxTokens)을 남긴다.
+                () -> assertThat(meterRegistry.get("code_review_llm_output_percent").tag("call_type", "REVIEW")
+                        .summary().totalAmount()).isCloseTo(3_277 * 100.0 / 4_096, within(1e-9))
         );
     }
 
@@ -471,7 +471,7 @@ class CodeReviewBedrockClientTest {
                 () -> assertThat(callTimer(Outcome.INVALID_OUTPUT).totalTime(TimeUnit.MILLISECONDS)).isEqualTo(1_500),
                 () -> assertThat(callTimer(Outcome.SDK_ERROR).count()).isOne(),
                 () -> assertThat(callTimer(Outcome.SDK_ERROR).totalTime(TimeUnit.MILLISECONDS)).isEqualTo(700),
-                () -> assertThat(meterRegistry.get("code_review_llm_output_ratio").tag("call_type", "REVIEW")
+                () -> assertThat(meterRegistry.get("code_review_llm_output_percent").tag("call_type", "REVIEW")
                         .summary().count()).isEqualTo(2)
         );
     }

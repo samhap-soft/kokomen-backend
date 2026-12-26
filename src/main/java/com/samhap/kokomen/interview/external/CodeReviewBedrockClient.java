@@ -190,9 +190,9 @@ public class CodeReviewBedrockClient {
     private JsonNode readToolInput(CodeReviewCallType callType, Long interviewId, ConverseResponse response,
                                    UsageDetails usageDetails, String toolName) {
         CodeReviewBedrockCallLogger.logUsage(callType, interviewId, response, usageDetails);
-        if (response.usage() != null && response.usage().outputTokens() != null) {
-            metrics.recordOutputRatio(callType,
-                    (double) response.usage().outputTokens() / usageDetails.maxTokens());
+        if (response.usage() != null && response.usage().outputTokens() != null && usageDetails.maxTokens() > 0) {
+            metrics.recordOutputPercent(callType,
+                    response.usage().outputTokens() * 100.0 / usageDetails.maxTokens());
         }
         if (response.stopReason() == StopReason.MAX_TOKENS) {
             log.error("코드 리뷰 LLM 응답이 maxTokens에서 잘렸습니다. callType: {}, interviewId: {}, maxTokens: {}, "
