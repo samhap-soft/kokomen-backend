@@ -20,12 +20,14 @@ import static org.mockito.Mockito.verify;
 
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ConflictException;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseClient;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseProperties;
 import com.samhap.kokomen.global.fixture.bedrock.BedrockConversePropertiesFixture;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignAnswerFixtureBuilder;
@@ -75,6 +77,8 @@ import com.samhap.kokomen.interview.tool.SystemDesignRequirementTurn;
 import com.samhap.kokomen.interview.tool.SystemDesignUserMessages;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberService;
+import com.samhap.kokomen.member.service.dto.ProfileUpdateRequest;
 import com.samhap.kokomen.payment.domain.PaymentType;
 import com.samhap.kokomen.payment.domain.TosspaymentsStatus;
 import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
@@ -124,6 +128,8 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
     private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
     private static final Duration CONCURRENT_TASK_TIMEOUT = Duration.ofSeconds(10);
+    private static final String CHANGED_NICKNAME = "바꾼 닉네임";
+    private static final String MEMBER_TABLE = "member";
     // URL 단축기 숨은 요구사항의 정해 둔 사실
     private static final String DAILY_FACT = "새로 만들어지는 단축 URL은 하루 평균 10만 개 정도예요.";
     private static final String RATIO_FACT = "단축 URL로 접속하는 조회 요청은 생성 요청의 100배쯤 된다고 보면 돼요.";
@@ -166,6 +172,10 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     private ObjectMapper objectMapper;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Autowired
+    private MemberService memberService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     // 질문 PK가 순번과, 면접 id가 질문 순번(1~6)과 우연히 같아지지 않게 다른 회원의 기록을 먼저 둔다.
     @BeforeEach
@@ -550,6 +560,107 @@ class SystemDesignAnswerServiceTest extends BaseTest {
         assertAll(
                 () -> assertThat(readInterview(systemDesignInterview).getTotalScore()).isEqualTo(50),
                 () -> assertThat(readMemberScore(member)).isEqualTo(150)
+        );
+    }
+
+    // 등급 점수 합이 음수면 회원 점수에서 빼되 0 아래로는 내려가지 않는다. 0 하한은 점수 UPDATE의 SQL(greatest)이 정한다.
+    @Test
+    void 등급_점수_합이_음수여서_0_아래로_내려가면_회원_점수는_0이다() {
+        // given
+        Member belowZero = saveMemberWithTokens(1, 50);
+        SystemDesignInterview belowZeroInterview = interviewTestSupport.saveInterviewWithAnswers(belowZero,
+                List.of(F, F, F, F, F));
+        SystemDesignAnswerDraft belowZeroDraft = prepare(belowZeroInterview, belowZero, MAX_QUESTION_COUNT);
+        Member aboveZero = saveMemberWithTokens(1, 50);
+        SystemDesignInterview aboveZeroInterview = interviewTestSupport.saveInterviewWithAnswers(aboveZero,
+                List.of(D, D, D, C, C));
+        SystemDesignAnswerDraft aboveZeroDraft = prepare(aboveZeroInterview, aboveZero, MAX_QUESTION_COUNT);
+
+        // when
+        answerService.saveLastAnswer(belowZeroDraft, endEvaluation(F, verdicts(0)));
+        answerService.saveLastAnswer(aboveZeroDraft, endEvaluation(C, verdicts(0)));
+
+        // then
+        // F -20 × 6 = -120, D -10 × 3 + C 0 × 3 = -30
+        assertAll(
+                () -> assertThat(readInterview(belowZeroInterview).getTotalScore()).isEqualTo(-120),
+                () -> assertThat(readMemberScore(belowZero)).isZero(),
+                () -> assertThat(readInterview(aboveZeroInterview).getTotalScore()).isEqualTo(-30),
+                () -> assertThat(readMemberScore(aboveZero)).isEqualTo(20)
+        );
+    }
+
+    /**
+     * 마지막 답변 저장이 회원 행을 엔티티로 고치면, 저장하는 사이 커밋된 프로필 수정(닉네임, 프로필 완료)을 저장의 커밋이 처음 읽은 값으로
+     * 되돌린다. 점수만 바꾸는 UPDATE는 다른 컬럼을 쓰지 않는다. 저장을 토큰 차감 직전에 세우고, 프로필 수정이 끝났거나 회원 행 잠금을
+     * 기다리기 시작하면 푼다.
+     */
+    @Test
+    void 마지막_답변을_저장하는_사이_프로필을_바꿔도_바꾼_닉네임과_프로필_완료가_남는다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(1, 100);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+
+        // when
+        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))),
+                () -> memberService.updateProfile(new MemberAuth(member.getId()),
+                        new ProfileUpdateRequest(CHANGED_NICKNAME)),
+                MEMBER_TABLE);
+
+        // then
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue(),
+                () -> assertThat(reloaded.getScore()).isEqualTo(220)
+        );
+    }
+
+    /**
+     * 반대 방향. 프로필 수정이 회원을 읽은 뒤 마지막 답변 저장이 점수를 더해 커밋하고, 그다음 프로필 수정이 커밋한다. 프로필 수정의 UPDATE가
+     * 모든 컬럼을 쓰면 읽어 둔 옛 점수로 더한 점수를 지운다. 바꾼 컬럼(닉네임, 프로필 완료)만 써야 점수가 남는다.
+     */
+    @Test
+    void 프로필_수정이_회원을_읽은_뒤_면접이_끝나도_더한_점수가_남는다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(1);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+        CountDownLatch profileRead = new CountDownLatch(1);
+        CountDownLatch lastAnswerSaved = new CountDownLatch(1);
+        ExecutorService profileUpdater = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> profileUpdate = profileUpdater.submit(() -> transactionTemplate.executeWithoutResult(status -> {
+                memberService.updateProfile(new MemberAuth(member.getId()), new ProfileUpdateRequest(CHANGED_NICKNAME));
+                profileRead.countDown();
+                awaitLatch(lastAnswerSaved);
+            }));
+            assertThat(profileRead.await(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+
+            // when
+            answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5)));
+            lastAnswerSaved.countDown();
+
+            // then
+            assertThat(profileUpdate).succeedsWithin(CONCURRENT_TASK_TIMEOUT);
+        } finally {
+            // 단언이 중간에 실패해도 멈춰 둔 프로필 수정을 풀고 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
+            lastAnswerSaved.countDown();
+            profileUpdater.shutdown();
+            if (!profileUpdater.awaitTermination(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                profileUpdater.shutdownNow();
+            }
+        }
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        // A 20 × 6 = 120
+        assertAll(
+                () -> assertThat(reloaded.getScore()).isEqualTo(120),
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue()
         );
     }
 
@@ -1094,6 +1205,17 @@ class SystemDesignAnswerServiceTest extends BaseTest {
 
     private static SystemDesignRequirementItem item(String name, String detail, SystemDesignRequirementSource source) {
         return new SystemDesignRequirementItem(name, detail, source);
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                throw new IllegalStateException("기다리던 신호가 오지 않았습니다.");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     private Member saveMemberWithTokens(int freeTokenCount) {

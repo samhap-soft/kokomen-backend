@@ -114,6 +114,16 @@ public class MemberService {
         return RankingPageResponse.of(rankings, currentPage, limit, totalElements);
     }
 
+    /**
+     * 면접을 끝낸 트랜잭션에서 등급 점수 합을 회원 점수에 더한다(0 아래로는 내려가지 않는다). 점수 컬럼만 바꾸는 UPDATE라 회원 엔티티를 읽지
+     * 않고, 다른 요청이 그사이 커밋한 프로필 수정이나 탈퇴를 덮지 않는다. delta가 0이어도 부른다(옛 음수 점수도 0으로 올리는 지금 규칙과
+     * 같게). 부르는 즉시 회원 행 쓰기 잠금을 잡으므로, 토큰 락과의 순서는 부르는 쪽이 정한다.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void addScore(Long memberId, int delta) {
+        memberRepository.addScoreModifying(memberId, delta);
+    }
+
     @Transactional
     public void updateProfile(MemberAuth memberAuth, ProfileUpdateRequest profileUpdateRequest) {
         Member member = readById(memberAuth.memberId());

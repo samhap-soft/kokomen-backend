@@ -4,6 +4,7 @@ import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.dto.RankingProjection;
 import java.util.List;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -38,5 +39,15 @@ public interface MemberRepository extends JpaRepository<Member, Long> {
 
     @Query(value = "SELECT COUNT(*) FROM member", nativeQuery = true)
     long countTotalMembers();
+
+    /**
+     * 회원 점수에 delta를 더하되 0 아래로는 내려가지 않게 한다(합이 음수면 0). 점수 컬럼만 바꾸고, 지금 커밋된 점수에 더한다. 그래서 같은
+     * 트랜잭션 밖에서 커밋된 닉네임·프로필 완료·탈퇴를 덮지 않는다. 바뀐 행 수는 보지 않는다(JDBC useAffectedRows 설정이면 0→0에서 0이다).
+     *
+     * <p>영속성 컨텍스트를 거치지 않는 UPDATE이고 부르는 즉시 회원 행 쓰기 잠금을 잡는다. 같은 트랜잭션에 회원 엔티티를 올려 두지 않는다.
+     */
+    @Modifying
+    @Query("UPDATE Member m SET m.score = greatest(m.score + :delta, 0) WHERE m.id = :memberId")
+    int addScoreModifying(@Param("memberId") Long memberId, @Param("delta") int delta);
 }
 

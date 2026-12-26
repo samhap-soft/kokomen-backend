@@ -2,6 +2,7 @@ package com.samhap.kokomen.interview.service.core;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.clearInvocations;
@@ -12,9 +13,11 @@ import com.samhap.kokomen.answer.domain.Answer;
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.answer.repository.AnswerRepository;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ExternalApiException;
 import com.samhap.kokomen.global.fixture.answer.AnswerFixtureBuilder;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.interview.BedrockResponseFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
@@ -34,6 +37,8 @@ import com.samhap.kokomen.interview.tool.InterviewProceedResult;
 import com.samhap.kokomen.interview.tool.QuestionAndAnswers;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberService;
+import com.samhap.kokomen.member.service.dto.ProfileUpdateRequest;
 import com.samhap.kokomen.payment.domain.PaymentType;
 import com.samhap.kokomen.payment.domain.TosspaymentsStatus;
 import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
@@ -67,6 +72,8 @@ class InterviewProceedServiceTest extends BaseTest {
     // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
     private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
     private static final Duration CONCURRENT_TASK_TIMEOUT = Duration.ofSeconds(10);
+    private static final String CHANGED_NICKNAME = "바꾼 닉네임";
+    private static final String MEMBER_TABLE = "member";
 
     @Autowired
     private InterviewProceedService interviewProceedService;
@@ -86,6 +93,10 @@ class InterviewProceedServiceTest extends BaseTest {
     private TokenRepository tokenRepository;
     @Autowired
     private TokenPurchaseRepository tokenPurchaseRepository;
+    @Autowired
+    private MemberService memberService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
 
     @Test
     void 면접을_이어가면_다음_질문과_답변을_저장하고_답변_토큰_1개를_차감한다() {
@@ -228,6 +239,38 @@ class InterviewProceedServiceTest extends BaseTest {
         assertThat(readMemberScore(member)).isEqualTo(finishedInterview.getTotalScore());
         assertThat(readFreeTokenCount(member)).isEqualTo(INITIAL_FREE_TOKEN_COUNT - 1);
         assertThat(readPaidTokenCount(member)).isEqualTo(TokenProduct.TOKEN_10.getTokenCount());
+    }
+
+    /**
+     * 마지막 답변 저장이 회원 행을 엔티티로 고치면, 저장하는 사이 커밋된 프로필 수정(닉네임, 프로필 완료)을 저장의 커밋이 처음 읽은 값으로
+     * 되돌린다. 점수만 바꾸는 UPDATE는 다른 컬럼을 쓰지 않는다. 저장을 토큰 차감 직전에 세우고, 프로필 수정이 끝났거나 회원 행 잠금을
+     * 기다리기 시작하면 푼다.
+     */
+    @Test
+    void 마지막_답변을_저장하는_사이_프로필을_바꿔도_바꾼_닉네임과_프로필_완료가_남는다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(INITIAL_FREE_TOKEN_COUNT);
+        Interview interview = saveInterview(member);
+        Question curQuestion = saveCurrentQuestion(interview, interview.getMaxQuestionCount() - 1);
+        QuestionAndAnswers questionAndAnswers = createQuestionAndAnswers(interview, curQuestion);
+
+        // when
+        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> interviewProceedService.proceedOrEndInterviewByBedrockFlowAsync(member.getId(),
+                        questionAndAnswers, BedrockResponseFixtureBuilder.builder().buildEnd(), interview.getId()),
+                () -> memberService.updateProfile(new MemberAuth(member.getId()),
+                        new ProfileUpdateRequest(CHANGED_NICKNAME)),
+                MEMBER_TABLE);
+
+        // then
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        Integer totalScore = readInterview(interview).getTotalScore();
+        assertAll(
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue(),
+                () -> assertThat(totalScore).isPositive(),
+                () -> assertThat(reloaded.getScore()).isEqualTo(totalScore)
+        );
     }
 
     @Test

@@ -37,7 +37,6 @@ import com.samhap.kokomen.interview.tool.SystemDesignEndCommand;
 import com.samhap.kokomen.interview.tool.SystemDesignNextBaseQuestion;
 import com.samhap.kokomen.interview.tool.SystemDesignProblemContext;
 import com.samhap.kokomen.interview.tool.SystemDesignRequirementTurn;
-import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.service.MemberService;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import jakarta.persistence.EntityManager;
@@ -170,14 +169,14 @@ public class SystemDesignAnswerService {
 
     /**
      * 마지막 답변을 저장하고 면접을 끝낸 뒤 토큰 1개를 차감한다. 평가 포인트 판정, 리포트 점수, 종합 피드백, 등급 점수 합을 같은
-     * 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 회원 점수는 차감 뒤에 더하고, 그 뒤에는 아무것도 하지 않는다.
+     * 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 회원 점수는 차감 뒤에 점수만 바꾸는 UPDATE로 더하고(회원
+     * 엔티티를 읽지 않는다), 그 뒤에는 아무것도 하지 않는다.
      */
     @Transactional
     public void saveLastAnswer(SystemDesignAnswerDraft draft, SystemDesignEndEvaluation evaluation) {
         if (!draft.isLast()) {
             throw new IllegalArgumentException("마지막 답변이 아닙니다. questionOrder: " + draft.questionOrder());
         }
-        Member member = memberService.readById(draft.memberId());
         SystemDesignInterview systemDesignInterview =
                 systemDesignInterviewService.readOwnedInterview(draft.interviewId(), draft.memberId());
         DesignDialogue dialogue = readDesignDialogue(systemDesignInterview);
@@ -195,8 +194,8 @@ public class SystemDesignAnswerService {
                 .sum();
         systemDesignInterview.getInterview().evaluate(evaluation.totalFeedback(), totalScore);
         chargeAnswerToken(draft.memberId());
-        // 회원 UPDATE가 차감 전 flush에 들어가지 않도록 점수는 차감 뒤에 더한다. 이유는 chargeAnswerToken에 적었다.
-        member.addScore(totalScore);
+        // 점수 UPDATE는 부르는 즉시 회원 행 쓰기 잠금을 잡으므로 차감 뒤에 더한다. 이유는 chargeAnswerToken에 적었다.
+        memberService.addScore(draft.memberId(), totalScore);
     }
 
     // 문제의 평가 포인트 순서로 판정을 저장하고 충족한 수를 돌려준다. 판정이 빠진 포인트가 있으면 아무것도 저장하지 않고 실패한다.
@@ -224,9 +223,10 @@ public class SystemDesignAnswerService {
      * useTokens는 REQUIRES_NEW라 호출하는 즉시 따로 커밋되어, 이후 이 트랜잭션이 롤백돼도 돌아오지 않는다. 그래서 저장을 모두
      * flush로 먼저 실행해 저장에 실패한 답변에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 답변도 함께 롤백된다.
      *
-     * <p>이 flush에 회원 UPDATE가 들어가면 안 된다. flush한 행의 락은 커밋 때까지 남는데, 차감은 그동안 토큰 락을 기다린다.
-     * 토큰 구매는 토큰 락을 쥔 채 token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰 락을
-     * 기다리면 두 쪽이 서로를 기다리다 토큰 락 대기 시간이 지나 차감이 실패한다(InterviewProceedService와 같은 순서).
+     * <p>차감 전에 회원 행을 쓰면 안 된다. 쓴 행의 락은 커밋 때까지 남는데, 차감은 그동안 토큰 락을 기다린다. 토큰 구매는 토큰 락을 쥔 채
+     * token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰 락을 기다리면 두 쪽이 서로를 기다리다 토큰
+     * 락 대기 시간이 지나 차감이 실패한다. 회원 점수 UPDATE는 부르는 즉시 그 락을 잡으므로 차감 뒤에 더한다(InterviewProceedService와
+     * 같은 순서).
      */
     private void chargeAnswerToken(Long memberId) {
         entityManager.flush();

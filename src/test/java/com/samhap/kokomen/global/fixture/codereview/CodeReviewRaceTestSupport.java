@@ -134,10 +134,55 @@ public class CodeReviewRaceTestSupport {
      * 제출은 행 잠금을 기다리고 있다.
      */
     public void awaitDoneOrRowLockWait(Future<?> resubmission) {
+        awaitDoneOrRowLockWait(resubmission, CODE_REVIEW_INTERVIEW_TABLE);
+    }
+
+    /**
+     * 다른 스레드의 작업이 끝났거나 그 테이블의 행 잠금을 기다리기 시작할 때까지 기다린다.
+     */
+    public void awaitDoneOrRowLockWait(Future<?> other, String tableName) {
         await().atMost(TIMEOUT)
                 .pollInterval(Duration.ofMillis(20))
-                .until(() -> resubmission.isDone()
-                        || performanceSchemaProbe.hasLockWait(CODE_REVIEW_INTERVIEW_TABLE));
+                .until(() -> other.isDone() || performanceSchemaProbe.hasLockWait(tableName));
+    }
+
+    /**
+     * 저장(save)을 이 회원의 토큰 차감 직전에 세우고, 그동안 다른 스레드에서 other를 돌린다. other가 끝났거나 tableName 행 잠금을 기다리기
+     * 시작하면 저장을 풀고, 두 작업이 끝나기를 기다린다. 어느 쪽이든 실패하면 그 예외를 던진다. 저장이 차감 직전에 서기 전에 끝났으면(실패)
+     * other를 돌리지 않고 저장의 결과를 던진다.
+     *
+     * <p>회원 행을 쓰는 다른 요청(프로필 수정, 탈퇴)이 저장 트랜잭션 도중에 커밋되는 경우를 만든다. 저장이 회원 행을 아직 잠그지 않았으면 other가
+     * 먼저 커밋하고, 잠갔으면 other가 그 행을 기다리다 저장이 커밋된 뒤에 커밋한다.
+     */
+    public void runWhileTokenChargePaused(Long memberId, Runnable save, Runnable other, String tableName)
+            throws Exception {
+        Pause pause = pauseTokenCharge(memberId);
+        ExecutorService saver = Executors.newSingleThreadExecutor();
+        ExecutorService otherRunner = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> saving = saver.submit(save);
+            if (!pause.awaitPaused()) {
+                saving.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                throw new IllegalStateException("저장이 토큰 차감 직전에 서지 않았습니다.");
+            }
+            Future<?> running = otherRunner.submit(other);
+            awaitDoneOrRowLockWait(running, tableName);
+            pause.release();
+            saving.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            running.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } finally {
+            // 단언이 중간에 실패해도 멈춘 저장을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 잠금이나 쓰기가 남지 않게 한다.
+            pause.release();
+            shutdownAndAwait(saver);
+            shutdownAndAwait(otherRunner);
+        }
+    }
+
+    private static void shutdownAndAwait(ExecutorService executorService) throws InterruptedException {
+        executorService.shutdown();
+        if (!executorService.awaitTermination(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+            executorService.shutdownNow();
+        }
     }
 
     public static final class Pause {

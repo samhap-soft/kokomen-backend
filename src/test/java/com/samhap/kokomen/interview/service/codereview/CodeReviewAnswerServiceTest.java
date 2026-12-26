@@ -7,9 +7,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.willThrow;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
+import com.samhap.kokomen.auth.service.AuthService;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ConflictException;
 import com.samhap.kokomen.global.exception.ForbiddenException;
@@ -20,6 +27,7 @@ import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSu
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport.Pause;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.InterviewState;
@@ -43,8 +51,17 @@ import com.samhap.kokomen.interview.tool.CodeReviewTurn;
 import com.samhap.kokomen.interview.tool.InterviewProceedState;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberService;
+import com.samhap.kokomen.member.service.dto.ProfileUpdateRequest;
+import com.samhap.kokomen.payment.domain.PaymentType;
+import com.samhap.kokomen.payment.domain.TosspaymentsStatus;
+import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
+import com.samhap.kokomen.product.domain.TokenProduct;
 import com.samhap.kokomen.token.domain.TokenType;
+import com.samhap.kokomen.token.dto.TokenPurchaseRequest;
 import com.samhap.kokomen.token.repository.TokenRepository;
+import com.samhap.kokomen.token.service.TokenFacadeService;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +78,15 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     private static final String ANSWER = "두 요청이 동시에 재고 검사를 통과하면 둘 다 재고를 줄여요.";
     private static final String NEXT_QUESTION = "쿠폰을 적용하는 부분에서는 이 요청을 보낸 회원을 어떻게 확인하나요?";
     private static final String TOTAL_FEEDBACK = "트랜잭션과 쿠폰 검증을 짚었고 꼬리질문에도 근거를 들어 답했어요.";
+    private static final String CHANGED_NICKNAME = "바꾼 닉네임";
+    // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
+    private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
+    private static final String MEMBER_TABLE = "member";
+    // MySQL이 정규화한 SQL(DIGEST_TEXT)은 예약어인 member 테이블 이름을 따옴표 없이 대문자 MEMBER로 적는다.
+    // 엔티티 변경으로 나가는 회원 UPDATE는 모든 컬럼을 이름 순서로 쓰므로 nickname이 SET의 첫 컬럼이다.
+    private static final String MEMBER_ALL_COLUMN_UPDATE_DIGEST = "UPDATE MEMBER SET `nickname`%";
+    private static final String MEMBER_UPDATE_DIGEST = "UPDATE MEMBER %";
+    private static final String MEMBER_SCORE_ONLY_UPDATE_DIGEST = "UPDATE MEMBER %`greatest`%";
 
     @Autowired
     private CodeReviewAnswerService answerService;
@@ -84,6 +110,14 @@ class CodeReviewAnswerServiceTest extends BaseTest {
     private MemberRepository memberRepository;
     @Autowired
     private TokenRepository tokenRepository;
+    @Autowired
+    private TokenFacadeService tokenFacadeService;
+    @Autowired
+    private MemberService memberService;
+    @Autowired
+    private AuthService authService;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
 
     @BeforeEach
     void setUp() {
@@ -249,6 +283,136 @@ class CodeReviewAnswerServiceTest extends BaseTest {
                         .hasSize(3),
                 () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30),
                 () -> assertThat(readTokenCount(member)).isZero()
+        );
+    }
+
+    /**
+     * 마지막 답변 저장이 회원 행을 엔티티로 고치면, 저장하는 사이 커밋된 프로필 수정(닉네임, 프로필 완료)을 저장의 커밋이 처음 읽은 값으로
+     * 되돌린다. 점수만 바꾸는 UPDATE는 다른 컬럼을 쓰지 않는다. 저장을 토큰 차감 직전에 세우고, 프로필 수정이 끝났거나 회원 행 잠금을
+     * 기다리기 시작하면 푼다.
+     */
+    @Test
+    void 마지막_답변을_저장하는_사이_프로필을_바꿔도_바꾼_닉네임과_프로필_완료가_남는다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when
+        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
+                () -> memberService.updateProfile(new MemberAuth(member.getId()),
+                        new ProfileUpdateRequest(CHANGED_NICKNAME)),
+                MEMBER_TABLE);
+
+        // then
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue(),
+                () -> assertThat(reloaded.getScore()).isEqualTo(30)
+        );
+    }
+
+    /**
+     * 탈퇴는 닉네임을 지우고 점수를 0으로 둔다. 마지막 답변 저장이 탈퇴 전에 읽은 회원 엔티티로 전 컬럼을 다시 쓰면 탈퇴한 회원의 닉네임이
+     * 되살아나 랭킹과 공개 리포트에 다시 보인다. 탈퇴 쪽이 언제 커밋되는지는 저장의 잠금 순서에 따라 달라 점수는 보지 않는다.
+     */
+    @Test
+    void 마지막_답변을_저장하는_사이_탈퇴하면_닉네임이_되살아나지_않는다() throws Exception {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+
+        // when
+        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)),
+                () -> authService.withdraw(new MemberAuth(member.getId())),
+                MEMBER_TABLE);
+
+        // then
+        assertThat(memberRepository.findById(member.getId()).orElseThrow().getNickname()).isNull();
+    }
+
+    /**
+     * 토큰 구매는 토큰 락을 쥔 채 결제 승인을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다. 마지막 답변이 회원
+     * 점수 UPDATE로 회원 행 X 락을 쥔 채 차감용 토큰 락을 기다리면 두 쪽이 서로를 기다린다. DB는 Redis 락 대기를 모르므로 이 순환은 토큰 락
+     * 대기 시간(3초)이 지나야 풀리고, 그때 답변이 실패해 면접이 끝나지 않는다(SystemDesignAnswerServiceTest와 같은 순서 가드).
+     */
+    @Test
+    void 토큰_구매_승인_중에_마지막_답변을_차감해도_면접을_끝낸다() throws InterruptedException {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        CountDownLatch confirmStarted = new CountDownLatch(1);
+        CountDownLatch confirmReleased = new CountDownLatch(1);
+        given(tosspaymentsClient.confirmPayment(any(), any())).willAnswer(invocation -> {
+            confirmStarted.countDown();
+            confirmReleased.await(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            return createConfirmedTokenPaymentResponse();
+        });
+        ExecutorService executorService = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> purchase = executorService.submit(
+                    () -> tokenFacadeService.purchaseTokens(member.getId(), createTokenPurchaseRequest()));
+            assertThat(confirmStarted.await(CodeReviewRaceTestSupport.TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .isTrue();
+            clearInvocations(redissonClient);
+
+            // when
+            Future<?> lastAnswer = executorService.submit(() -> answerService.saveLastAnswer(draft,
+                    new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK)));
+            // 차감이 토큰 락을 요청한 뒤에 결제 승인을 끝내, 차감 전에 실행된 쓰기가 구매의 INSERT보다 먼저 락을 잡게 한다.
+            verify(redissonClient, timeout(CodeReviewRaceTestSupport.TIMEOUT.toMillis()))
+                    .getLock(TOKEN_LOCK_KEY_PREFIX + member.getId());
+            confirmReleased.countDown();
+
+            // then
+            assertThat(purchase).succeedsWithin(CodeReviewRaceTestSupport.TIMEOUT);
+            assertThat(lastAnswer).succeedsWithin(CodeReviewRaceTestSupport.TIMEOUT);
+        } finally {
+            // 단언이 중간에 실패해도 멈춰 둔 결제 승인을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
+            confirmReleased.countDown();
+            executorService.shutdown();
+            if (!executorService.awaitTermination(CodeReviewRaceTestSupport.TIMEOUT.toMillis(),
+                    TimeUnit.MILLISECONDS)) {
+                executorService.shutdownNow();
+            }
+        }
+        assertAll(
+                () -> assertThat(interviewRepository.findById(interviewId).orElseThrow().getInterviewState())
+                        .isEqualTo(InterviewState.FINISHED),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30),
+                () -> assertThat(readTokenCount(member)).isEqualTo(TokenProduct.TOKEN_10.getTokenCount())
+        );
+    }
+
+    // 회원 점수는 점수 컬럼만 바꾸는 UPDATE 한 번으로 더한다. 엔티티 변경으로 더하면 닉네임·프로필 완료까지 쓰는 UPDATE가 나가고,
+    // @DynamicUpdate를 붙여도 읽은 점수에 더한 값을 쓴다(0 하한을 SQL이 정하지 않는다).
+    @Test
+    void 마지막_답변을_저장하면_회원_행은_점수만_UPDATE한다() {
+        // given
+        Member member = saveMember(1);
+        Long interviewId = interviewTestSupport.saveEvaluatedReview(member, 2).getInterview().getId();
+        AnswerDraft draft = answerService.prepare(interviewId, member.getId(), 3, ANSWER);
+        long allColumnUpdatesBefore = performanceSchemaProbe.countStatements(MEMBER_ALL_COLUMN_UPDATE_DIGEST);
+        long memberUpdatesBefore = performanceSchemaProbe.countStatements(MEMBER_UPDATE_DIGEST);
+        long scoreOnlyUpdatesBefore = performanceSchemaProbe.countStatements(MEMBER_SCORE_ONLY_UPDATE_DIGEST);
+
+        // when
+        answerService.saveLastAnswer(draft, new CodeReviewEndEvaluation(A, "피드백", TOTAL_FEEDBACK));
+
+        // then
+        assertAll(
+                () -> assertThat(performanceSchemaProbe.countStatements(MEMBER_ALL_COLUMN_UPDATE_DIGEST)
+                        - allColumnUpdatesBefore).isZero(),
+                () -> assertThat(performanceSchemaProbe.countStatements(MEMBER_UPDATE_DIGEST) - memberUpdatesBefore)
+                        .isOne(),
+                () -> assertThat(performanceSchemaProbe.countStatements(MEMBER_SCORE_ONLY_UPDATE_DIGEST)
+                        - scoreOnlyUpdatesBefore).isOne(),
+                () -> assertThat(memberRepository.findById(member.getId()).orElseThrow().getScore()).isEqualTo(30)
         );
     }
 
@@ -619,6 +783,21 @@ class CodeReviewAnswerServiceTest extends BaseTest {
         tokenRepository.save(TokenFixtureBuilder.builder()
                 .memberId(member.getId()).type(TokenType.PAID).tokenCount(0).build());
         return member;
+    }
+
+    private TokenPurchaseRequest createTokenPurchaseRequest() {
+        return new TokenPurchaseRequest("payment_key", "order_id", TokenProduct.TOKEN_10.getPrice(),
+                TokenProduct.TOKEN_10.getOrderName(), TokenProduct.TOKEN_10.name());
+    }
+
+    private TosspaymentsPaymentResponse createConfirmedTokenPaymentResponse() {
+        return new TosspaymentsPaymentResponse(
+                "payment_key", PaymentType.NORMAL, "order_id", TokenProduct.TOKEN_10.getOrderName(),
+                "tvivarepublica", "KRW", "카드", TokenProduct.TOKEN_10.getPrice(), TokenProduct.TOKEN_10.getPrice(),
+                TosspaymentsStatus.DONE, LocalDateTime.now(), LocalDateTime.now(),
+                "transaction_key", 9091L, 909L, 0L, 0L, true,
+                "{}", null, null, null, "KR", null, null
+        );
     }
 
     private int readTokenCount(Member member) {

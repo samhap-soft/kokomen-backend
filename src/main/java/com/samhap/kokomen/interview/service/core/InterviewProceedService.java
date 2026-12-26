@@ -14,7 +14,6 @@ import com.samhap.kokomen.interview.external.dto.response.LlmResponse;
 import com.samhap.kokomen.interview.external.dto.response.NextQuestionResponse;
 import com.samhap.kokomen.interview.external.dto.response.TotalFeedbackResponse;
 import com.samhap.kokomen.interview.service.question.QuestionService;
-import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.service.MemberService;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import jakarta.persistence.EntityManager;
@@ -42,18 +41,14 @@ public class InterviewProceedService {
             LlmResponse llmResponse,
             Long interviewId
     ) {
-        Member member = null;
-        if (memberId != null) {
-            member = memberService.readById(memberId);
-        }
         Interview interview = interviewService.readInterview(interviewId);
         InterviewProceedResult result = saveProceedResult(questionAndAnswers, llmResponse, interview);
         if (memberId != null) {
             chargeAnswerToken(memberId);
         }
-        // 회원 UPDATE가 차감 전 flush에 들어가지 않도록 점수는 차감 뒤에 더한다. 이유는 chargeAnswerToken에 적었다.
-        if (member != null && !result.isInProgress()) {
-            member.addScore(interview.getTotalScore());
+        // 점수 UPDATE는 부르는 즉시 회원 행 쓰기 잠금을 잡으므로 차감 뒤에 더한다. 이유는 chargeAnswerToken에 적었다.
+        if (memberId != null && !result.isInProgress()) {
+            memberService.addScore(memberId, interview.getTotalScore());
         }
         return result;
     }
@@ -101,9 +96,9 @@ public class InterviewProceedService {
      * 저장을 모두 끝낸 뒤 차감한다. 면접 평가처럼 커밋 때로 미뤄진 UPDATE도 flush로 먼저 실행해 저장에 실패한 진행에는
      * 과금하지 않는다. 토큰이 부족해 차감이 실패하면 저장한 진행 결과도 함께 롤백된다.
      *
-     * <p>이 flush에 회원 UPDATE가 들어가면 안 된다. flush한 행의 락은 커밋 때까지 남는데, 차감은 그동안 토큰 락을 기다린다.
-     * 토큰 구매는 토큰 락을 쥔 채 token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채
-     * 토큰 락을 기다리면 두 쪽이 서로를 기다리다 토큰 락 대기 시간이 지나 차감이 실패한다. 그래서 회원 점수는 차감 뒤에 더한다.
+     * <p>차감 전에 회원 행을 쓰면 안 된다. 쓴 행의 락은 커밋 때까지 남는데, 차감은 그동안 토큰 락을 기다린다. 토큰 구매는 토큰 락을 쥔 채
+     * token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰 락을 기다리면 두 쪽이 서로를 기다리다 토큰
+     * 락 대기 시간이 지나 차감이 실패한다. 회원 점수 UPDATE(MemberService#addScore)는 부르는 즉시 그 락을 잡으므로 차감 뒤에 더한다.
      */
     private void chargeAnswerToken(Long memberId) {
         entityManager.flush();

@@ -30,7 +30,6 @@ import com.samhap.kokomen.interview.tool.CodeReviewReviewContext.EvaluatedCommen
 import com.samhap.kokomen.interview.tool.CodeReviewReviewContext.PointStatus;
 import com.samhap.kokomen.interview.tool.CodeReviewTurn;
 import com.samhap.kokomen.interview.tool.InterviewProceedState;
-import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.service.MemberService;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import jakarta.persistence.EntityManager;
@@ -158,9 +157,9 @@ public class CodeReviewAnswerService {
 
     /**
      * 마지막 답변을 저장하고 면접을 끝낸 뒤 토큰 1개를 차감한다. 리포트 점수(핵심 포인트 발견률과 등급 4개), 종합 피드백, 등급 점수 합을
-     * 같은 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 면접 행을 잠근 뒤 지금 시도인지 보고(차감 직전에 한 번
-     * 더), 회원은 그 뒤에 읽는다(잠금이 트랜잭션의 첫 읽기여야 한다). 회원 점수는 차감 뒤에 더하고, 그 뒤에는 아무것도 하지 않는다
-     * (SystemDesignAnswerService와 같은 순서).
+     * 같은 트랜잭션에 저장하므로 COMPLETED가 보이면 리포트를 바로 조립할 수 있다. 면접 행 잠금이 트랜잭션의 첫 읽기이고, 그 뒤 지금
+     * 시도인지 본다(차감 직전에 한 번 더). 회원 점수는 차감 뒤에 점수만 바꾸는 UPDATE로 더하고(회원 엔티티를 읽지 않는다), 그 뒤에는
+     * 아무것도 하지 않는다(SystemDesignAnswerService와 같은 순서).
      *
      * @throws CodeReviewStaleEvaluationException 지금 시도가 아니다(같은 질문에 다시 낸 답이 있거나 채점 상태가 사라졌다)
      */
@@ -172,7 +171,6 @@ public class CodeReviewAnswerService {
         CodeReviewInterview codeReviewInterview =
                 codeReviewInterviewService.readOwnedInterviewForUpdate(draft.interviewId(), draft.memberId());
         verifyCurrentAttempt(draft);
-        Member member = memberService.readById(draft.memberId());
         CodeReviewDialogue dialogue = codeReviewInterviewService.readDialogue(codeReviewInterview);
         CodeReviewQuestion question = readCurrentQuestion(codeReviewInterview, dialogue, draft.questionOrder());
         answerRepository.save(new CodeReviewAnswer(question, draft.content(), evaluation.rank(),
@@ -190,8 +188,8 @@ public class CodeReviewAnswerService {
         codeReviewInterview.getInterview().evaluate(evaluation.totalFeedback(), totalScore);
         verifyCurrentAttempt(draft);
         chargeToken(draft.memberId());
-        // 회원 UPDATE가 차감 전 flush에 들어가지 않도록 점수는 차감 뒤에 더한다. 이유는 chargeToken에 적었다.
-        member.addScore(totalScore);
+        // 점수 UPDATE는 부르는 즉시 회원 행 쓰기 잠금을 잡으므로 차감 뒤에 더한다. 이유는 chargeToken에 적었다.
+        memberService.addScore(draft.memberId(), totalScore);
     }
 
     // 리뷰 등급, 앞 꼬리질문 답변의 등급(순번 순서), 마지막 답변 등급. 모두 4개다(CodeReviewReportScore가 검사한다).
@@ -208,9 +206,10 @@ public class CodeReviewAnswerService {
      * useTokens는 REQUIRES_NEW라 호출하는 즉시 따로 커밋되어, 이후 이 트랜잭션이 롤백돼도 돌아오지 않는다. 그래서 저장을 모두 flush로 먼저
      * 실행해 저장에 실패한 답변에는 과금하지 않는다. 토큰이 모자라 차감이 실패하면 저장한 답변도 함께 롤백된다.
      *
-     * <p>이 flush에 회원 UPDATE가 들어가면 안 된다. 토큰 구매가 토큰 락을 쥔 채 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰
-     * 락을 기다리면 서로를 기다리다 차감이 실패한다(SystemDesignAnswerService와 같은 순서). 트랜잭션 처음에 잡은 code_review_interview 행
-     * 잠금은 토큰 쪽이 기다리지 않는 행이라, 쥔 채 토큰 락을 기다려도 이 순서와 엇갈리지 않는다.
+     * <p>차감 전에 회원 행을 쓰면 안 된다. 토큰 구매가 토큰 락을 쥔 채 회원 행 S 락을 기다리므로, 회원 행 X 락을 쥔 채 토큰 락을 기다리면
+     * 서로를 기다리다 차감이 실패한다. 회원 점수 UPDATE는 부르는 즉시 그 락을 잡으므로 차감 뒤에 더한다(SystemDesignAnswerService와 같은
+     * 순서). 트랜잭션 처음에 잡은 code_review_interview 행 잠금은 토큰 쪽이 기다리지 않는 행이라, 쥔 채 토큰 락을 기다려도 이 순서와
+     * 엇갈리지 않는다.
      */
     private void chargeToken(Long memberId) {
         entityManager.flush();
