@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.willAnswer;
 import static org.mockito.BDDMockito.willThrow;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,6 +41,7 @@ import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.InterviewState;
 import com.samhap.kokomen.interview.domain.RootQuestion;
+import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignDiagram;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignInterview;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignProblem;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignProblemState;
@@ -64,6 +66,8 @@ import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignIntervi
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignRequirementAnswerResponse;
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignRequirementQuestionRequest;
 import com.samhap.kokomen.interview.service.dto.systemdesign.SystemDesignRequirementsCompleteResponse;
+import com.samhap.kokomen.interview.service.systemdesign.SystemDesignAnswerService;
+import com.samhap.kokomen.interview.service.systemdesign.SystemDesignAnswerService.SystemDesignAnswerDraft;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignInterviewService;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignLlmBulkhead;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedStateStore;
@@ -89,15 +93,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import org.redisson.client.codec.Codec;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 class SystemDesignInterviewFacadeServiceTest extends BaseTest {
 
     private static final String ROOT_QUESTION_METRIC_NAME = "root_question_interview_count";
     private static final String ANSWER_CONTENT = "API 서버 앞에 Redis 캐시를 두고, 캐시에 없을 때만 DB를 읽어요.";
+    private static final Duration CONCURRENT_TASK_TIMEOUT = Duration.ofSeconds(10);
     private static final String TEMPORARILY_UNAVAILABLE_MESSAGE = "일시적인 문제로 요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요.";
 
     @Autowired
@@ -124,8 +131,12 @@ class SystemDesignInterviewFacadeServiceTest extends BaseTest {
     private RootQuestionRepository rootQuestionRepository;
     @Autowired
     private MemberRepository memberRepository;
-    @Autowired
+    // 토큰 검사 직전에 다른 커밋을 끼우려고 스파이로 둔다(사전_검사와_토큰_검사_사이에_마지막_답변이_저장되면_...). 다른 테스트에는 실제
+    // 저장소와 같다.
+    @MockitoSpyBean
     private TokenRepository tokenRepository;
+    @Autowired
+    private SystemDesignAnswerService systemDesignAnswerService;
     @Autowired
     private SystemDesignRequirementQuestionRepository requirementQuestionRepository;
     @Autowired
@@ -717,6 +728,53 @@ class SystemDesignInterviewFacadeServiceTest extends BaseTest {
                 .isInstanceOf(ConflictException.class)
                 .hasMessage("이미 끝난 면접이에요.");
         assertAll(
+                () -> assertThat(redisService.get(lockKeyOf(member), String.class)).isEmpty(),
+                () -> verify(systemDesignAnswerBedrockClient, never()).evaluateEnd(any())
+        );
+    }
+
+    /**
+     * 사전 검사(상태)와 토큰 검사는 다른 트랜잭션이다. 응답을 받지 못한 6번째 답변을 다시 보낸 요청이 사전 검사를 통과한 바로 뒤에 워커가 그
+     * 답변을 저장하면(마지막 토큰 차감과 한 커밋), 토큰 검사는 줄어든 토큰만 본다. 그때도 토큰 부족(400)이 아니라 끝난 면접(409)으로 알려야
+     * 구매 안내로 가지 않는다. 요청 스레드가 토큰을 처음 읽기 직전에 마지막 답변 저장을 다른 스레드에서 커밋시켜 순서를 정한다.
+     */
+    @Test
+    void 사전_검사와_토큰_검사_사이에_마지막_답변이_저장되면_토큰_부족이_아니라_끝난_면접이다() throws Exception {
+        // given
+        interviewTestSupport.saveOtherMemberRecords();
+        Member member = saveMemberWithTokens(1);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(B, B, B, B, B));
+        SystemDesignAnswerDraft draft = systemDesignAnswerService.prepare(interviewIdOf(systemDesignInterview),
+                member.getId(), 6, ANSWER_CONTENT, SystemDesignDiagram.from(diagramRequest().toInput()));
+        Thread requestThread = Thread.currentThread();
+        AtomicBoolean savedBeforeTokenCheck = new AtomicBoolean();
+        Answer<?> readThrough = mockingDetails(tokenRepository).getMockCreationSettings().getDefaultAnswer();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            willAnswer(invocation -> {
+                if (Thread.currentThread() == requestThread && savedBeforeTokenCheck.compareAndSet(false, true)) {
+                    worker.submit(() -> systemDesignAnswerService.saveLastAnswer(draft, endEvaluation()))
+                            .get(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                }
+                return readThrough.answer(invocation);
+            }).given(tokenRepository).findByMemberIdAndType(member.getId(), TokenType.FREE);
+
+            // when & then
+            assertThatThrownBy(() -> submitAnswer(systemDesignInterview, member, 6, validRequest()))
+                    .isInstanceOf(ConflictException.class)
+                    .hasMessage("이미 끝난 면접이에요.");
+        } finally {
+            worker.shutdown();
+            if (!worker.awaitTermination(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                worker.shutdownNow();
+            }
+        }
+        assertAll(
+                () -> assertThat(savedBeforeTokenCheck).isTrue(),
+                () -> assertThat(readTokenCount(member)).isZero(),
+                () -> assertThat(systemDesignInterviewFacadeService.findInterview(interviewIdOf(systemDesignInterview),
+                        new MemberAuth(member.getId())).interviewState()).isEqualTo(InterviewState.FINISHED),
                 () -> assertThat(redisService.get(lockKeyOf(member), String.class)).isEmpty(),
                 () -> verify(systemDesignAnswerBedrockClient, never()).evaluateEnd(any())
         );
