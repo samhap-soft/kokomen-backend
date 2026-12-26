@@ -28,7 +28,6 @@ import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.QuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.interview.RootQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
-import com.samhap.kokomen.global.fixture.time.MutableClock;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.Interview;
@@ -50,6 +49,8 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import io.micrometer.core.instrument.MockClock;
+import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.List;
@@ -93,8 +94,8 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
     private static final String REJECTED_METRIC = "bedrock_flow_rejected";
     private static final Duration DEADLINE = AsyncConfig.BEDROCK_FLOW_START_DEADLINE;
 
-    private final MutableClock clock = new MutableClock();
-    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    private final MockClock clock = new MockClock();
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
     private InterviewProceedBedrockFlowAsyncService asyncService;
 
     /**
@@ -262,7 +263,7 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
                 createQuestionAndAnswers(interview, curQuestion), interview.getId(), lockKey, lockValue);
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -300,7 +301,7 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
         workerLogger.addAppender(workerLogs);
         try {
             // when
-            clock.advance(DEADLINE.plusMillis(1));
+            clock.add(DEADLINE.plusMillis(1));
             executor.runAll();
 
             // then
@@ -342,7 +343,7 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
                 UUID.randomUUID().toString());
 
         // when
-        clock.advance(DEADLINE);
+        clock.add(DEADLINE);
         executor.runNext();
 
         // then
@@ -386,7 +387,7 @@ class InterviewProceedBedrockFlowAsyncServiceTest extends BaseTest {
     private InterviewProceedBedrockFlowAsyncService assemble(ThreadPoolTaskExecutor executor) {
         return new InterviewProceedBedrockFlowAsyncService(interviewProceedService, questionService,
                 tokenFacadeService, interviewProceedBedrockClient, answerFeedbackBedrockClient, redisService, executor,
-                clock, meterRegistry);
+                meterRegistry);
     }
 
     private InterviewProceedState proceed(Member member, Question curQuestion) {

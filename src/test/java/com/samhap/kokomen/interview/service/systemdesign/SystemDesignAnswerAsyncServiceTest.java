@@ -27,7 +27,6 @@ import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignDiagramFixture;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewTestSupport;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemContextFixture;
-import com.samhap.kokomen.global.fixture.time.MutableClock;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.InterviewState;
@@ -53,6 +52,8 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import io.micrometer.core.instrument.MockClock;
+import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -119,8 +120,8 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
     private static final Duration DEADLINE = AsyncConfig.BEDROCK_FLOW_START_DEADLINE;
     private static final long CONCURRENT_TASK_TIMEOUT_MILLIS = 10_000;
 
-    private final MutableClock clock = new MutableClock();
-    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    private final MockClock clock = new MockClock();
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
     private SystemDesignAnswerAsyncService asyncService;
     private Logger failureCounterLogger;
     private ListAppender<ILoggingEvent> failureCounterLogs;
@@ -348,7 +349,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -375,7 +376,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -402,7 +403,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
 
         // when
-        clock.advance(DEADLINE);
+        clock.add(DEADLINE);
         executor.runAll();
 
         // then
@@ -440,7 +441,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
             assertThat(executor.getQueueSize()).isOne();
 
             // when
-            clock.advance(DEADLINE.plusMillis(1));
+            clock.add(DEADLINE.plusMillis(1));
             busyReleased.countDown();
         } finally {
             busyReleased.countDown();
@@ -470,7 +471,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         workerLogger.addAppender(workerLogs);
         try {
             // when
-            clock.advance(DEADLINE.plusMillis(1));
+            clock.add(DEADLINE.plusMillis(1));
             executor.runAll();
 
             // then
@@ -500,7 +501,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
         assemble(executor).submit(draft, proceedLock.acquire(member.getId()));
 
         // when
-        clock.advance(Duration.ofSeconds(2));
+        clock.add(Duration.ofSeconds(2));
         executor.runAll();
 
         // then
@@ -729,7 +730,7 @@ class SystemDesignAnswerAsyncServiceTest extends BaseTest {
 
     private SystemDesignAnswerAsyncService assemble(ThreadPoolTaskExecutor executor) {
         return new SystemDesignAnswerAsyncService(answerService, systemDesignAnswerBedrockClient, stateStore,
-                failureCounter, proceedLock, executor, clock, meterRegistry);
+                failureCounter, proceedLock, executor, meterRegistry);
     }
 
     private String readFailCount(Long interviewId, int questionOrder) {

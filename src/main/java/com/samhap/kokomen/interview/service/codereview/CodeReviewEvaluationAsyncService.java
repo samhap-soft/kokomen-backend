@@ -7,9 +7,7 @@ import com.samhap.kokomen.interview.service.codereview.CodeReviewReviewService.R
 import com.samhap.kokomen.interview.service.infra.BedrockFlowStartDeadline;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignProceedLock;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
@@ -58,7 +56,6 @@ public class CodeReviewEvaluationAsyncService {
                                             SystemDesignProceedLock proceedLock,
                                             @Qualifier("bedrockFlowCallbackExecutor")
                                             ThreadPoolTaskExecutor bedrockFlowCallbackExecutor,
-                                            Clock clock,
                                             MeterRegistry meterRegistry) {
         this.reviewService = reviewService;
         this.answerService = answerService;
@@ -67,8 +64,7 @@ public class CodeReviewEvaluationAsyncService {
         this.failureCounter = failureCounter;
         this.proceedLock = proceedLock;
         this.executor = bedrockFlowCallbackExecutor;
-        this.startDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
-                BedrockFlowStartDeadline.CODE_REVIEW_FLOW);
+        this.startDeadline = new BedrockFlowStartDeadline(meterRegistry, BedrockFlowStartDeadline.CODE_REVIEW_FLOW);
     }
 
     /**
@@ -105,9 +101,9 @@ public class CodeReviewEvaluationAsyncService {
                         Runnable evaluation) {
         Map<String, String> mdcContext = MDC.getCopyOfContextMap();
         try {
-            Instant submittedAt = startDeadline.submittedAt();
+            long submittedNanos = startDeadline.submittedAt();
             executor.execute(() -> evaluate(interviewId, step, memberId, attemptId, lockValue, mdcContext,
-                    submittedAt, evaluation));
+                    submittedNanos, evaluation));
         } catch (RuntimeException e) {
             log.error("코드 리뷰 평가 작업 제출 실패 - interviewId: {}, step: {}, memberId: {}", interviewId, step, memberId,
                     e);
@@ -122,10 +118,10 @@ public class CodeReviewEvaluationAsyncService {
     }
 
     private void evaluate(Long interviewId, int step, Long memberId, String attemptId, String lockValue,
-                          Map<String, String> mdcContext, Instant submittedAt, Runnable evaluation) {
+                          Map<String, String> mdcContext, long submittedNanos, Runnable evaluation) {
         try {
             restoreMdc(mdcContext);
-            Duration waited = startDeadline.recordStart(submittedAt);
+            Duration waited = startDeadline.recordStart(submittedNanos);
             if (startDeadline.isExpired(waited)) {
                 log.error("코드 리뷰 평가 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, step: {}, memberId: {}, "
                         + "waitedMillis: {}", startDeadline.flow(), interviewId, step, memberId, waited.toMillis());

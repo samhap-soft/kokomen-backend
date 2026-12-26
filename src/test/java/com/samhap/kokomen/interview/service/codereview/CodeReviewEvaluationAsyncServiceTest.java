@@ -29,7 +29,6 @@ import com.samhap.kokomen.global.fixture.codereview.CodeReviewInterviewTestSuppo
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewProceedStateTestSupport;
 import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
-import com.samhap.kokomen.global.fixture.time.MutableClock;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.global.service.RedisService;
 import com.samhap.kokomen.interview.domain.Interview;
@@ -52,6 +51,8 @@ import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
+import io.micrometer.core.instrument.MockClock;
+import io.micrometer.core.instrument.simple.SimpleConfig;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
@@ -112,8 +113,8 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     private static final String REJECTED_METRIC = "bedrock_flow_rejected";
     private static final Duration DEADLINE = AsyncConfig.BEDROCK_FLOW_START_DEADLINE;
 
-    private final MutableClock clock = new MutableClock();
-    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    private final MockClock clock = new MockClock();
+    private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
     private CodeReviewEvaluationAsyncService asyncService;
     private Logger workerLogger;
     private ListAppender<ILoggingEvent> workerLogs;
@@ -332,7 +333,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         assemble(executor).submitReview(draft, lockValue);
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -366,7 +367,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         ReviewDraft currentDraft = reviewService.prepare(interviewId, member.getId(), SUBMISSION);
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -390,7 +391,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         assemble(executor).submitAnswer(draft, lockValue);
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -416,7 +417,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         assemble(executor).submitReview(draft, lockValue);
 
         // when
-        clock.advance(DEADLINE);
+        clock.add(DEADLINE);
         executor.runAll();
 
         // then
@@ -438,7 +439,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
         assemble(executor).submitReview(draft, lockValue);
 
         // when
-        clock.advance(DEADLINE.plusMillis(1));
+        clock.add(DEADLINE.plusMillis(1));
         executor.runAll();
 
         // then
@@ -640,7 +641,7 @@ class CodeReviewEvaluationAsyncServiceTest extends BaseTest {
     private CodeReviewEvaluationAsyncService assemble(ThreadPoolTaskExecutor executor,
                                                       CodeReviewProceedStateStore store) {
         return new CodeReviewEvaluationAsyncService(reviewService, answerService, codeReviewBedrockClient, store,
-                failureCounter, proceedLock, executor, clock, meterRegistry);
+                failureCounter, proceedLock, executor, meterRegistry);
     }
 
     // 큐가 가득 찬 실행기

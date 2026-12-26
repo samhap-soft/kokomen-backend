@@ -15,9 +15,7 @@ import com.samhap.kokomen.interview.tool.InterviewProceedState;
 import com.samhap.kokomen.interview.tool.QuestionAndAnswers;
 import com.samhap.kokomen.token.service.TokenFacadeService;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
@@ -56,7 +54,6 @@ public class InterviewProceedBedrockFlowAsyncService {
             RedisService redisService,
             @Qualifier("bedrockFlowCallbackExecutor")
             ThreadPoolTaskExecutor bedrockFlowCallbackExecutor,
-            Clock clock,
             MeterRegistry meterRegistry) {
         this.interviewProceedService = interviewProceedService;
         this.questionService = questionService;
@@ -65,9 +62,9 @@ public class InterviewProceedBedrockFlowAsyncService {
         this.answerFeedbackBedrockClient = answerFeedbackBedrockClient;
         this.redisService = redisService;
         this.executor = bedrockFlowCallbackExecutor;
-        this.proceedStartDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
+        this.proceedStartDeadline = new BedrockFlowStartDeadline(meterRegistry,
                 BedrockFlowStartDeadline.INTERVIEW_FLOW);
-        this.feedbackStartDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
+        this.feedbackStartDeadline = new BedrockFlowStartDeadline(meterRegistry,
                 BedrockFlowStartDeadline.ANSWER_FEEDBACK_FLOW);
     }
 
@@ -81,9 +78,9 @@ public class InterviewProceedBedrockFlowAsyncService {
                 Duration.ofSeconds(300));
 
         try {
-            Instant submittedAt = proceedStartDeadline.submittedAt();
+            long submittedNanos = proceedStartDeadline.submittedAt();
             executor.execute(() -> processBedrockProceed(memberId, questionAndAnswers, interviewId, lockKey, lockValue,
-                    interviewProceedStateKey, mdcContext, submittedAt));
+                    interviewProceedStateKey, mdcContext, submittedNanos));
         } catch (Exception e) {
             log.error("Bedrock 비동기 작업 제출 실패 - {}", interviewProceedStateKey, e);
             if (e instanceof TaskRejectedException) {
@@ -98,10 +95,10 @@ public class InterviewProceedBedrockFlowAsyncService {
 
     private void processBedrockProceed(Long memberId, QuestionAndAnswers questionAndAnswers, Long interviewId,
                                        String lockKey, String lockValue, String interviewProceedStateKey,
-                                       Map<String, String> mdcContext, Instant submittedAt) {
+                                       Map<String, String> mdcContext, long submittedNanos) {
         try {
             setMdcContext(mdcContext);
-            Duration waited = proceedStartDeadline.recordStart(submittedAt);
+            Duration waited = proceedStartDeadline.recordStart(submittedNanos);
             if (proceedStartDeadline.isExpired(waited)) {
                 log.error("Bedrock 답변 처리 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, "
                                 + "interviewProceedStateKey: {}, waitedMillis: {}", proceedStartDeadline.flow(),
@@ -186,11 +183,11 @@ public class InterviewProceedBedrockFlowAsyncService {
                                                    Map<String, String> mdcContext,
                                                    AnswerRank curAnswerRank, Long curAnswerId) {
         try {
-            Instant submittedAt = feedbackStartDeadline.submittedAt();
+            long submittedNanos = feedbackStartDeadline.submittedAt();
             executor.execute(() -> {
                 try {
                     setMdcContext(mdcContext);
-                    Duration waited = feedbackStartDeadline.recordStart(submittedAt);
+                    Duration waited = feedbackStartDeadline.recordStart(submittedNanos);
                     if (feedbackStartDeadline.isExpired(waited)) {
                         log.error("답변 피드백 시작 마감 초과로 LLM 없이 건너뜀 - flow: {}, answerId: {}, waitedMillis: {}",
                                 feedbackStartDeadline.flow(), curAnswerId, waited.toMillis());

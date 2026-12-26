@@ -5,9 +5,7 @@ import com.samhap.kokomen.interview.external.SystemDesignAnswerBedrockClient;
 import com.samhap.kokomen.interview.service.infra.BedrockFlowStartDeadline;
 import com.samhap.kokomen.interview.service.systemdesign.SystemDesignAnswerService.SystemDesignAnswerDraft;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
@@ -48,7 +46,6 @@ public class SystemDesignAnswerAsyncService {
                                           SystemDesignProceedLock proceedLock,
                                           @Qualifier("bedrockFlowCallbackExecutor")
                                           ThreadPoolTaskExecutor bedrockFlowCallbackExecutor,
-                                          Clock clock,
                                           MeterRegistry meterRegistry) {
         this.answerService = answerService;
         this.answerBedrockClient = answerBedrockClient;
@@ -56,8 +53,7 @@ public class SystemDesignAnswerAsyncService {
         this.failureCounter = failureCounter;
         this.proceedLock = proceedLock;
         this.executor = bedrockFlowCallbackExecutor;
-        this.startDeadline = new BedrockFlowStartDeadline(clock, meterRegistry,
-                BedrockFlowStartDeadline.SYSTEM_DESIGN_FLOW);
+        this.startDeadline = new BedrockFlowStartDeadline(meterRegistry, BedrockFlowStartDeadline.SYSTEM_DESIGN_FLOW);
     }
 
     /**
@@ -71,8 +67,8 @@ public class SystemDesignAnswerAsyncService {
         Map<String, String> mdcContext = MDC.getCopyOfContextMap();
         try {
             stateStore.markPending(draft.interviewId(), draft.questionOrder());
-            Instant submittedAt = startDeadline.submittedAt();
-            executor.execute(() -> grade(draft, lockValue, mdcContext, submittedAt));
+            long submittedNanos = startDeadline.submittedAt();
+            executor.execute(() -> grade(draft, lockValue, mdcContext, submittedNanos));
         } catch (RuntimeException e) {
             log.error("시스템 설계 답변 채점 작업 제출 실패 - interviewId: {}, questionOrder: {}, memberId: {}",
                     draft.interviewId(), draft.questionOrder(), draft.memberId(), e);
@@ -86,10 +82,10 @@ public class SystemDesignAnswerAsyncService {
     }
 
     private void grade(SystemDesignAnswerDraft draft, String lockValue, Map<String, String> mdcContext,
-                       Instant submittedAt) {
+                       long submittedNanos) {
         try {
             restoreMdc(mdcContext);
-            Duration waited = startDeadline.recordStart(submittedAt);
+            Duration waited = startDeadline.recordStart(submittedNanos);
             if (startDeadline.isExpired(waited)) {
                 log.error("시스템 설계 답변 채점 시작 마감 초과로 LLM 없이 실패 - flow: {}, interviewId: {}, questionOrder: {}, "
                                 + "memberId: {}, waitedMillis: {}", startDeadline.flow(), draft.interviewId(),
