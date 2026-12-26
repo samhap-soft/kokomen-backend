@@ -147,7 +147,8 @@ public class TokenFacadeService {
      *
      * <p>지금 스레드가 그 락을 쥐고 있는지 차감 전에 한 번, 커밋 직전(beforeCommit)에 한 번 더 본다. 쥐지 않았으면 차감·커밋하지 않고
      * 실패해 롤백한다. 두 번째 확인은 저장 메서드를 바깥 트랜잭션 안에서 불러 락이 커밋 전에 풀린 경우와 워치독이 갱신하지 못해 락이 만료된
-     * 경우를 거른다. 마지막 flush와 COMMIT 사이에 만료되는 경우는 남는다. 확인은 Redis 명령이고 그동안 이 트랜잭션은 쓴 행의 잠금을 쥔다.
+     * 경우를 거른다. 마지막 flush와 COMMIT 사이에 만료되는 경우는 남는다. 확인은 Redis 명령이고 그동안 이 트랜잭션은 쓴 행의 잠금(유료로
+     * 차감해도 잠금 읽기로 본 무료 토큰 행 포함)을 쥔다.
      *
      * @throws IllegalStateException 지금 스레드가 이 회원의 토큰 락을 쥐고 있지 않다
      */
@@ -171,9 +172,12 @@ public class TokenFacadeService {
     }
 
     // useTokens와 useTokensInCurrentTransaction의 본문이다. 두 공개 메서드는 서로 부르지 않는다(같은 빈 안에서 부르면 프록시를 거치지
-    // 않아 락과 트랜잭션 전파가 빠진다).
+    // 않아 락과 트랜잭션 전파가 빠진다). 무료·유료는 지금 커밋된 무료 토큰 수(잠금 읽기)로 나눈다. 토큰 락이 덮지 않는 일일 무료 재충전을
+    // 트랜잭션 스냅숏으로 놓치면 무료 토큰이 있는데도 유료 토큰을 쓴다. 이 트랜잭션에서 무료 토큰 행을 처음 읽는 곳이어야 한다(Hibernate는 이미
+    // 올라온 엔티티의 옛 값을 돌려준다). 유료 토큰 수와 구매 목록은 스냅숏으로 읽는다. 스냅숏 뒤에 커밋된 지급만 남았으면 "토큰 갯수가
+    // 부족합니다."로 롤백될 수는 있어도, 무료 대신 유료를 쓰지는 않는다.
     private void deductTokens(Long memberId, int count) {
-        int freeTokenCount = tokenService.readFreeTokenCount(memberId);
+        int freeTokenCount = tokenService.readFreeTokenCountForUpdate(memberId);
         int paidTokenCount = tokenService.readPaidTokenCount(memberId);
 
         if (freeTokenCount + paidTokenCount < count) {

@@ -80,6 +80,7 @@ import com.samhap.kokomen.interview.tool.SystemDesignRequirementTurn;
 import com.samhap.kokomen.interview.tool.SystemDesignUserMessages;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberSchedulerService;
 import com.samhap.kokomen.member.service.MemberService;
 import com.samhap.kokomen.member.service.dto.ProfileUpdateRequest;
 import com.samhap.kokomen.payment.domain.PaymentType;
@@ -93,6 +94,7 @@ import com.samhap.kokomen.token.dto.TokenPurchaseRequest;
 import com.samhap.kokomen.token.repository.TokenPurchaseRepository;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import com.samhap.kokomen.token.service.TokenService;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Comparator;
@@ -137,6 +139,7 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     private static final String CHANGED_NICKNAME = "바꾼 닉네임";
     private static final String MEMBER_TABLE = "member";
     private static final String INTERVIEW_TABLE = "interview";
+    private static final String TOKEN_TABLE = "token";
     // URL 단축기 숨은 요구사항의 정해 둔 사실
     private static final String DAILY_FACT = "새로 만들어지는 단축 URL은 하루 평균 10만 개 정도예요.";
     private static final String RATIO_FACT = "단축 URL로 접속하는 조회 요청은 생성 요청의 100배쯤 된다고 보면 돼요.";
@@ -187,6 +190,8 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     private MySqlPerformanceSchemaProbe performanceSchemaProbe;
     @Autowired
     private TokenPurchaseRepository tokenPurchaseRepository;
+    @Autowired
+    private MemberSchedulerService memberSchedulerService;
 
     // 질문 PK가 순번과, 면접 id가 질문 순번(1~6)과 우연히 같아지지 않게 다른 회원의 기록을 먼저 둔다.
     @BeforeEach
@@ -528,6 +533,43 @@ class SystemDesignAnswerServiceTest extends BaseTest {
                         .getRemainingCount()).isZero(),
                 () -> assertThat(tokenPurchaseRepository.findById(grantedPurchaseId).orElseThrow()
                         .getRemainingCount()).isOne()
+        );
+    }
+
+    /**
+     * 자정의 무료 토큰 재충전은 토큰 락 없이 무료 토큰 행 전체를 바꾼다. 답변 저장 트랜잭션은 면접을 처음 읽을 때 스냅숏을 만들므로, 그 뒤
+     * 커밋된 재충전을 스냅숏으로 읽고 무료·유료를 나누면 무료 토큰이 있는데도 유료 토큰을 쓰고 환불할 수 있던 구매를 쓴다. 저장을 차감
+     * 직전에 세우고 재충전을 커밋시킨 뒤 푼다(저장은 아직 토큰 행을 잠그지 않아 재충전이 기다리지 않는다). 무료 0, 유료 1(환불할 수 있는
+     * 구매 1건)에서 시작한다. 스냅숏은 REPEATABLE READ에서만 생긴다(테스트 커넥션 풀은 PoolResettingFlywayMigrationStrategy가 맞춘다).
+     */
+    @Test
+    void 저장하는_사이_자정_무료_토큰_재충전이_커밋되면_유료_토큰이_아니라_무료_토큰을_쓴다() throws Exception {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase refundablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.REFUNDABLE).build());
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+
+        // when
+        boolean rechargeWaited = raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveAnswer(draft, answerEvaluation(A, "다듬은 3번 질문이에요.")),
+                () -> memberSchedulerService.rechargeDailyFreeToken(),
+                TOKEN_TABLE);
+
+        // then
+        TokenPurchase reloadedPurchase = tokenPurchaseRepository.findById(refundablePurchase.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(rechargeWaited).isFalse(),
+                () -> assertThat(readTokenCount(member, TokenType.FREE))
+                        .isEqualTo(TokenService.DAILY_FREE_TOKEN_COUNT - 1),
+                () -> assertThat(readTokenCount(member, TokenType.PAID)).isOne(),
+                () -> assertThat(reloadedPurchase.getRemainingCount()).isOne(),
+                () -> assertThat(reloadedPurchase.isRefundable()).isTrue()
         );
     }
 
