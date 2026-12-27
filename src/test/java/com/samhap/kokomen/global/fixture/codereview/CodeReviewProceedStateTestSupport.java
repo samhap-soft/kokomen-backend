@@ -55,6 +55,11 @@ public class CodeReviewProceedStateTestSupport {
         stateStore.markFailed(interviewId, step, ATTEMPT_ID);
     }
 
+    // 워커가 이 시도의 실패를 남긴 것과 같다(평가 상태가 이 시도의 LLM_PENDING일 때만 LLM_FAILED로 바꾼다).
+    public void markFailed(Long interviewId, int step, String attemptId) {
+        stateStore.markFailed(interviewId, step, attemptId);
+    }
+
     // 평가 상태가 TTL(5분)로 사라진 것과 같다. 진행 락도 같은 TTL이라 이때부터 같은 단계를 다시 낼 수 있다.
     public void expire(Long interviewId, int step) {
         redisService.deleteKey(CodeReviewProceedStateStore.createKey(interviewId, step));

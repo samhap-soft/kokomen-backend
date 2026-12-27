@@ -937,12 +937,12 @@ class InterviewControllerTest extends BaseControllerTest {
     @Test
     void 자신의_인터뷰_결과_조회() throws Exception {
         // given
-        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        // 이 면접(-30점)을 끝내기 전 점수가 100이었던 회원이다. 면접을 끝낸 뒤의 점수 70으로 저장한다.
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().score(70).build());
         MockHttpSession session = new MockHttpSession();
         session.setAttribute("MEMBER_ID", member.getId());
         RootQuestion rootQuestion = rootQuestionRepository.save(
                 RootQuestionFixtureBuilder.builder().content("자바의 특징은 무엇인가요?").build());
-        member.addScore(100);
         Interview interview = interviewRepository.save(
                 InterviewFixtureBuilder.builder().member(member).rootQuestion(rootQuestion).build());
         Question question1 = questionRepository.save(
@@ -974,8 +974,6 @@ class InterviewControllerTest extends BaseControllerTest {
 
         interview.evaluate("제대로 좀 공부 해라.", -30);
         interviewRepository.save(interview);
-        member.addScore(-30);
-        memberRepository.save(member);
 
         // Add reference answers from other members for the same root question
         Member otherMember1 = memberRepository.save(MemberFixtureBuilder.builder().nickname("김철수").build());

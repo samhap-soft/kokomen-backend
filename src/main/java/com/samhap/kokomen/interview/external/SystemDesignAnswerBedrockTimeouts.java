@@ -17,7 +17,9 @@ import software.amazon.awssdk.services.bedrockruntime.model.ThrottlingException;
  *
  * <p>Converse는 생성을 마친 뒤 응답을 한 번에 보내므로 소켓 타임아웃이 곧 한 번 시도의 생성 시간 상한이다. L3 출력 상한 3,200토큰을 약
  * 62 tok/s로 끝까지 쓰면 약 52초라, 입력 처리 시간과 느린 시간대를 감안해 소켓 타임아웃을 70초로 둔다. API_CALL_TIMEOUT 85초는 재시도까지
- * 포함한 한 호출의 상한이고, 6번째 답변 폴링 한도(90초) 안에 결과가 저장되거나 LLM_FAILED가 보이게 한다.
+ * 포함한 한 호출의 상한이고, 6번째 답변 폴링 한도(90초) 안에 결과가 저장되거나 LLM_FAILED가 보이게 한다. 상한은 LLM 호출이 시작될 때부터
+ * 잰다. 요청이 몰려 실행기 큐에서 기다리면 그만큼 늦어지므로, 제출 뒤 시작 마감(AsyncConfig.BEDROCK_FLOW_START_DEADLINE, 5초) 안에
+ * 시작한 채점만 LLM을 부른다. 그래서 최악(마감 + 85초 + 토큰 락 대기 3초 + 저장)이면 90초를 몇 초 넘긴다.
  *
  * <p>L2와 L3가 이 클라이언트 하나를 같이 쓰고, L2에 30초 폴링에 맞춘 상한을 따로 두지 않는다. 요청 단위
  * {@code overrideConfiguration(apiCallTimeout)}으로 L2만 짧게 끊을 수는 있다(SDK가 요청 값을 클라이언트 값보다 먼저 쓴다). 하지만 L2 출력

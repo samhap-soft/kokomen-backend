@@ -94,7 +94,10 @@ public class SystemDesignProceedLock {
         }
     }
 
-    private static String createLockKey(Long memberId) {
+    /**
+     * 회원 단위 진행 락 키. 기존 면접 답변·코드 리뷰와 같은 키다. 워커가 락이 아직 자기 제출의 것인지 볼 때도 이 키를 쓴다.
+     */
+    public static String createLockKey(Long memberId) {
         return InterviewProceedFacadeService.createInterviewProceedLockKey(memberId);
     }
 }

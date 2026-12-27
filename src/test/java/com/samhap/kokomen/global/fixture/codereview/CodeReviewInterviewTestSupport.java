@@ -28,12 +28,14 @@ import com.samhap.kokomen.interview.repository.codereview.CodeReviewInterviewRep
 import com.samhap.kokomen.interview.repository.codereview.CodeReviewQuestionRepository;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberService;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 코드 리뷰 면접을 진행 상태별로 저장한다. 문제는 {@link CodeReviewProblemTestSupport}의 시드 문제(핵심 포인트 3개)다.
@@ -93,6 +95,8 @@ public class CodeReviewInterviewTestSupport {
     private final CodeReviewCorePointResultRepository corePointResultRepository;
     private final CodeReviewQuestionRepository questionRepository;
     private final CodeReviewAnswerRepository answerRepository;
+    private final MemberService memberService;
+    private final TransactionTemplate transactionTemplate;
     private final JdbcTemplate jdbcTemplate;
 
     public CodeReviewInterviewTestSupport(CodeReviewProblemTestSupport problemTestSupport,
@@ -104,6 +108,8 @@ public class CodeReviewInterviewTestSupport {
                                           CodeReviewCorePointResultRepository corePointResultRepository,
                                           CodeReviewQuestionRepository questionRepository,
                                           CodeReviewAnswerRepository answerRepository,
+                                          MemberService memberService,
+                                          TransactionTemplate transactionTemplate,
                                           JdbcTemplate jdbcTemplate) {
         this.problemTestSupport = problemTestSupport;
         this.memberRepository = memberRepository;
@@ -114,6 +120,8 @@ public class CodeReviewInterviewTestSupport {
         this.corePointResultRepository = corePointResultRepository;
         this.questionRepository = questionRepository;
         this.answerRepository = answerRepository;
+        this.memberService = memberService;
+        this.transactionTemplate = transactionTemplate;
         this.jdbcTemplate = jdbcTemplate;
     }
 
@@ -209,9 +217,9 @@ public class CodeReviewInterviewTestSupport {
         Interview interview = interviewRepository.findById(codeReviewInterview.getInterview().getId()).orElseThrow();
         interview.evaluate(TOTAL_FEEDBACK, FINISHED_TOTAL_SCORE);
         interviewRepository.save(interview);
-        Member interviewee = memberRepository.findById(member.getId()).orElseThrow();
-        interviewee.addScore(FINISHED_TOTAL_SCORE);
-        memberRepository.save(interviewee);
+        // 서비스와 같이 점수 컬럼만 바꾸는 UPDATE로 더한다(MANDATORY라 트랜잭션 안에서 부른다).
+        transactionTemplate.executeWithoutResult(
+                status -> memberService.addScore(member.getId(), FINISHED_TOTAL_SCORE));
         return codeReviewInterviewRepository.save(codeReviewInterview);
     }
 

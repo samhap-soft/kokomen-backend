@@ -20,14 +20,18 @@ import static org.mockito.Mockito.verify;
 
 import com.samhap.kokomen.answer.domain.AnswerRank;
 import com.samhap.kokomen.global.BaseTest;
+import com.samhap.kokomen.global.dto.MemberAuth;
 import com.samhap.kokomen.global.exception.BadRequestException;
 import com.samhap.kokomen.global.exception.ConflictException;
 import com.samhap.kokomen.global.exception.NotFoundException;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseClient;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseProperties;
 import com.samhap.kokomen.global.fixture.bedrock.BedrockConversePropertiesFixture;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport;
+import com.samhap.kokomen.global.fixture.codereview.CodeReviewRaceTestSupport.Pause;
 import com.samhap.kokomen.global.fixture.interview.InterviewFixtureBuilder;
 import com.samhap.kokomen.global.fixture.member.MemberFixtureBuilder;
+import com.samhap.kokomen.global.fixture.mysql.MySqlPerformanceSchemaProbe;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignAnswerFixtureBuilder;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignDiagramFixture;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignInterviewFixtureBuilder;
@@ -36,6 +40,7 @@ import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemContext
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignProblemTestSupport;
 import com.samhap.kokomen.global.fixture.systemdesign.SystemDesignRequirementQuestionFixtureBuilder;
 import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
+import com.samhap.kokomen.global.fixture.token.TokenPurchaseFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.InterviewState;
 import com.samhap.kokomen.interview.domain.systemdesign.SystemDesignAnswer;
@@ -75,14 +80,21 @@ import com.samhap.kokomen.interview.tool.SystemDesignRequirementTurn;
 import com.samhap.kokomen.interview.tool.SystemDesignUserMessages;
 import com.samhap.kokomen.member.domain.Member;
 import com.samhap.kokomen.member.repository.MemberRepository;
+import com.samhap.kokomen.member.service.MemberSchedulerService;
+import com.samhap.kokomen.member.service.MemberService;
+import com.samhap.kokomen.member.service.dto.ProfileUpdateRequest;
 import com.samhap.kokomen.payment.domain.PaymentType;
 import com.samhap.kokomen.payment.domain.TosspaymentsStatus;
 import com.samhap.kokomen.payment.external.dto.TosspaymentsPaymentResponse;
 import com.samhap.kokomen.product.domain.TokenProduct;
+import com.samhap.kokomen.token.domain.TokenPurchase;
+import com.samhap.kokomen.token.domain.TokenPurchaseState;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.dto.TokenPurchaseRequest;
+import com.samhap.kokomen.token.repository.TokenPurchaseRepository;
 import com.samhap.kokomen.token.repository.TokenRepository;
 import com.samhap.kokomen.token.service.TokenFacadeService;
+import com.samhap.kokomen.token.service.TokenService;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Comparator;
@@ -121,9 +133,13 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     private static final String NOT_CURRENT_QUESTION_MESSAGE = "지금 질문이 아니에요.";
     private static final String INTERVIEW_FINISHED_MESSAGE = "이미 끝난 면접이에요.";
     private static final String QUESTION_NOT_FOUND_MESSAGE = "질문을 찾을 수 없어요.";
-    // TokenFacadeService의 @DistributedLock(prefix = "token", key = "#memberId")가 쓰는 Redisson 락 이름
+    // 회원 단위 토큰 락(@DistributedLock(prefix = "token"))의 Redisson 락 이름. 저장 메서드와 토큰 구매·환불이 같은 락을 잡는다.
     private static final String TOKEN_LOCK_KEY_PREFIX = "lock:token:";
     private static final Duration CONCURRENT_TASK_TIMEOUT = Duration.ofSeconds(10);
+    private static final String CHANGED_NICKNAME = "바꾼 닉네임";
+    private static final String MEMBER_TABLE = "member";
+    private static final String INTERVIEW_TABLE = "interview";
+    private static final String TOKEN_TABLE = "token";
     // URL 단축기 숨은 요구사항의 정해 둔 사실
     private static final String DAILY_FACT = "새로 만들어지는 단축 URL은 하루 평균 10만 개 정도예요.";
     private static final String RATIO_FACT = "단축 URL로 접속하는 조회 요청은 생성 요청의 100배쯤 된다고 보면 돼요.";
@@ -166,6 +182,16 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     private ObjectMapper objectMapper;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Autowired
+    private MemberService memberService;
+    @Autowired
+    private CodeReviewRaceTestSupport raceTestSupport;
+    @Autowired
+    private MySqlPerformanceSchemaProbe performanceSchemaProbe;
+    @Autowired
+    private TokenPurchaseRepository tokenPurchaseRepository;
+    @Autowired
+    private MemberSchedulerService memberSchedulerService;
 
     // 질문 PK가 순번과, 면접 id가 질문 순번(1~6)과 우연히 같아지지 않게 다른 회원의 기록을 먼저 둔다.
     @BeforeEach
@@ -251,8 +277,8 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     }
 
     /**
-     * 면접 종료(interview.evaluate)와 리포트 점수는 엔티티 변경이라 UPDATE가 커밋 때로 미뤄진다. 차감(REQUIRES_NEW)이 그보다 먼저
-     * 커밋되면 저장에 실패한 마지막 답변에도 과금된다. 종합 피드백 컬럼(VARCHAR 2000)을 넘겨 그 UPDATE를 실패시킨다.
+     * 면접 종료(interview.evaluate)와 리포트 점수는 엔티티 변경이라 UPDATE가 커밋 때로 미뤄진다. 차감과 저장은 한 트랜잭션이라 그
+     * UPDATE가 실패하면 차감도 함께 롤백된다. 종합 피드백 컬럼(VARCHAR 2000)을 넘겨 그 UPDATE를 실패시킨다.
      */
     @Test
     void 면접_종료를_저장하지_못하면_마지막_답변_토큰을_차감하지_않는다() {
@@ -302,8 +328,9 @@ class SystemDesignAnswerServiceTest extends BaseTest {
     }
 
     /**
-     * 토큰 구매는 토큰 락을 쥔 채 token_purchase INSERT의 FK 검사로 회원 행 S 락을 기다린다. 마지막 답변이 회원 점수 UPDATE로
-     * 회원 행 X 락을 쥔 채 차감용 토큰 락을 기다리면 두 쪽이 서로를 기다리다 토큰 락 대기 시간이 지나 차감이 실패한다.
+     * 토큰 구매는 토큰 락을 쥔 채 결제 승인을 기다리고, 승인 뒤 token_purchase INSERT의 FK 검사로 회원 행 S 락을 잡는다. 저장은 트랜잭션을
+     * 시작하기 전에 토큰 락을 잡으므로, 구매가 락을 쥔 동안 DB 잠금을 하나도 쥐지 않고 기다린다. 저장이 행 잠금을 쥔 채 토큰 락을 기다리면
+     * DB가 모르는 순환이 생겨 토큰 락 대기 시간(3초)이 지나야 풀리고, 그때 마지막 답변이 실패한다.
      */
     @Test
     void 토큰_구매_승인_중에_마지막_답변을_차감해도_면접을_끝낸다() throws InterruptedException {
@@ -329,14 +356,17 @@ class SystemDesignAnswerServiceTest extends BaseTest {
             // when
             Future<?> lastAnswer = executorService.submit(
                     () -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))));
-            // 차감이 토큰 락을 요청한 뒤에 결제 승인을 끝내, 차감 전에 실행된 쓰기가 구매의 INSERT보다 먼저 락을 잡게 한다.
+            // 저장이 토큰 락을 요청한 뒤에 그때 쥔 면접 행 잠금을 세고 결제 승인을 끝낸다.
             verify(redissonClient, timeout(CONCURRENT_TASK_TIMEOUT.toMillis()))
                     .getLock(TOKEN_LOCK_KEY_PREFIX + member.getId());
+            long interviewLocksWhileWaiting = performanceSchemaProbe.countLocks(INTERVIEW_TABLE,
+                    String.valueOf(systemDesignInterview.getInterview().getId()));
             confirmReleased.countDown();
 
             // then
             assertThat(purchase).succeedsWithin(CONCURRENT_TASK_TIMEOUT);
             assertThat(lastAnswer).succeedsWithin(CONCURRENT_TASK_TIMEOUT);
+            assertThat(interviewLocksWhileWaiting).isZero();
         } finally {
             // 단언이 중간에 실패해도 멈춰 둔 결제 승인을 풀고 두 작업이 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
             confirmReleased.countDown();
@@ -352,6 +382,194 @@ class SystemDesignAnswerServiceTest extends BaseTest {
                 () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(19),
                 () -> assertThat(readTokenCount(member, TokenType.PAID))
                         .isEqualTo(TokenProduct.TOKEN_10.getTokenCount())
+        );
+    }
+
+    // 차감과 답변 저장은 한 커밋이다. 차감한 뒤 저장의 커밋이 실패하면(연결 끊김, 장애 조치 등) 답변도 차감도 남지 않는다.
+    @Test
+    void 답변_저장이_차감_뒤_커밋에_실패하면_답변과_토큰이_그대로다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveAnswer(draft, answerEvaluation(A, "다듬은 3번 질문이에요.")))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(6),
+                () -> assertThat(readAnswers(systemDesignInterview)).hasSize(1),
+                () -> assertThat(readQuestions(systemDesignInterview)).hasSize(2)
+        );
+    }
+
+    @Test
+    void 마지막_답변_저장이_차감_뒤_커밋에_실패하면_면접이_끝나지_않고_토큰과_점수가_그대로다() {
+        // given
+        Member member = saveMemberWithTokens(1, 100);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+
+        // when & then
+        assertThatThrownBy(() -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+        assertAll(
+                () -> assertThat(readInterview(systemDesignInterview).getInterviewState())
+                        .isEqualTo(InterviewState.IN_PROGRESS),
+                () -> assertThat(readSystemDesignInterview(systemDesignInterview).getReportScore()).isNull(),
+                () -> assertThat(readAnswers(systemDesignInterview)).hasSize(5),
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(1),
+                () -> assertThat(readMemberScore(member)).isEqualTo(100)
+        );
+    }
+
+    // 커밋에 실패한 단계를 다시 저장하면(워커가 LLM_FAILED를 남기고 사용자가 다시 낸 경우) 그 단계의 토큰은 한 번만 빠진다.
+    @Test
+    void 커밋에_실패한_단계를_다시_저장하면_토큰을_한_번만_차감한다() {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        raceTestSupport.failCommitAfterTokenCharge(member.getId());
+        SystemDesignAnswerDraft failedDraft = prepare(systemDesignInterview, member, 2);
+        assertThatThrownBy(() -> answerService.saveAnswer(failedDraft, answerEvaluation(A, "다듬은 3번 질문이에요.")))
+                .hasMessage(CodeReviewRaceTestSupport.INJECTED_COMMIT_FAILURE);
+
+        // when
+        answerService.saveAnswer(prepare(systemDesignInterview, member, 2), answerEvaluation(A, "다듬은 3번 질문이에요."));
+
+        // then
+        assertAll(
+                () -> assertThat(readAnswers(systemDesignInterview)).hasSize(2),
+                () -> assertThat(readQuestions(systemDesignInterview)).hasSize(3),
+                () -> assertThat(readTokenCount(member, TokenType.FREE)).isEqualTo(5)
+        );
+    }
+
+    // 차감과 저장이 한 커밋이므로 저장이 커밋될 때까지 이 회원의 토큰 락을 쥐고 있어야 한다. 커밋 전에 풀면 다음 락 보유자(구매·환불·다른
+    // 차감)가 커밋 전의 잔액과 구매 건을 읽는다.
+    @Test
+    void 저장이_커밋될_때까지_토큰_락을_쥐고_있다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(6);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+        Pause pause = raceTestSupport.pauseBeforeCommitAfterTokenCharge(member.getId());
+        ExecutorService saver = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> saving = saver.submit(() -> answerService.saveAnswer(draft,
+                    answerEvaluation(A, "다듬은 3번 질문이에요.")));
+            assertThat(pause.awaitPaused()).isTrue();
+
+            // when
+            long tokenLocksBeforeCommit = redissonClient.getKeys()
+                    .countExists(CodeReviewRaceTestSupport.tokenLockKey(member.getId()));
+            pause.release();
+
+            // then
+            assertThat(saving).succeedsWithin(CONCURRENT_TASK_TIMEOUT);
+            assertThat(tokenLocksBeforeCommit).isOne();
+        } finally {
+            pause.release();
+            saver.shutdown();
+            if (!saver.awaitTermination(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                saver.shutdownNow();
+            }
+        }
+    }
+
+    // 잠금 순서는 결과 행(면접 행 UPDATE 포함) → 회원 행(점수 UPDATE) → 토큰 행이다. 차감 직전에 세워 보면 면접 행과 회원 행은 이미 쓰기
+    // 잠금이 걸려 있어야 한다. 결과를 flush하지 않으면 JPQL 점수 UPDATE는 회원 테이블의 대기 변경만 내보내 면접 행 UPDATE가 커밋 때(토큰
+    // 뒤)로 밀리고, 점수를 차감 뒤에 더하면 회원 행이 토큰 뒤로 간다.
+    @Test
+    void 마지막_답변_저장은_차감_직전에_면접_행과_회원_행을_이미_잠갔다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(1, 100);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+
+        // when
+        List<Long> lockCounts = raceTestSupport.countRowLocksAtTokenCharge(member.getId(),
+                () -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))),
+                INTERVIEW_TABLE, String.valueOf(systemDesignInterview.getInterview().getId()),
+                MEMBER_TABLE, String.valueOf(member.getId()));
+
+        // then
+        assertThat(lockCounts).allSatisfy(lockCount -> assertThat(lockCount).isPositive());
+    }
+
+    /**
+     * 웹훅·결제 복구의 토큰 지급은 토큰 락 없이 token_purchase INSERT(FK 검사로 회원 행 S 락) → 유료 토큰 UPDATE 순서로 잠근다. 마지막 답변
+     * 저장도 회원 행 → 토큰 행 순서로 잠가야(점수 UPDATE를 차감 앞에) 두 트랜잭션이 엇갈리지 않는다. 지급이 회원 행 S 락을 쥔 동안 저장이 그
+     * 행을 기다리게 한 뒤 지급을 끝낸다. 무료 토큰을 0으로 두어 차감이 유료 토큰 행을 잠그게 한다.
+     */
+    @Test
+    void 웹훅_지급이_회원_행_S_락을_쥔_동안_마지막_답변을_저장해도_교착이_없다() throws Exception {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase usablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.USABLE).build());
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(B, B, B, B, B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+
+        // when
+        long grantedPurchaseId = raceTestSupport.runWhileWebhookGrantHoldsMemberRow(member.getId(), 1,
+                () -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))));
+
+        // then
+        assertAll(
+                () -> assertThat(readInterview(systemDesignInterview).getInterviewState())
+                        .isEqualTo(InterviewState.FINISHED),
+                () -> assertThat(readTokenCount(member, TokenType.PAID)).isOne(),
+                () -> assertThat(tokenPurchaseRepository.findById(usablePurchase.getId()).orElseThrow()
+                        .getRemainingCount()).isZero(),
+                () -> assertThat(tokenPurchaseRepository.findById(grantedPurchaseId).orElseThrow()
+                        .getRemainingCount()).isOne()
+        );
+    }
+
+    /**
+     * 자정의 무료 토큰 재충전은 토큰 락 없이 무료 토큰 행 전체를 바꾼다. 답변 저장 트랜잭션은 면접을 처음 읽을 때 스냅숏을 만들므로, 그 뒤
+     * 커밋된 재충전을 스냅숏으로 읽고 무료·유료를 나누면 무료 토큰이 있는데도 유료 토큰을 쓰고 환불할 수 있던 구매를 쓴다. 저장을 차감
+     * 직전에 세우고 재충전을 커밋시킨 뒤 푼다(저장은 아직 토큰 행을 잠그지 않아 재충전이 기다리지 않는다). 무료 0, 유료 1(환불할 수 있는
+     * 구매 1건)에서 시작한다. 스냅숏은 REPEATABLE READ에서만 생긴다(테스트 커넥션 풀은 PoolResettingFlywayMigrationStrategy가 맞춘다).
+     */
+    @Test
+    void 저장하는_사이_자정_무료_토큰_재충전이_커밋되면_유료_토큰이_아니라_무료_토큰을_쓴다() throws Exception {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.FREE).tokenCount(0).build());
+        tokenRepository.save(TokenFixtureBuilder.builder()
+                .memberId(member.getId()).type(TokenType.PAID).tokenCount(1).build());
+        TokenPurchase refundablePurchase = tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder()
+                .memberId(member.getId()).purchaseCount(1).state(TokenPurchaseState.REFUNDABLE).build());
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member, List.of(B));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, 2);
+
+        // when
+        boolean rechargeWaited = raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveAnswer(draft, answerEvaluation(A, "다듬은 3번 질문이에요.")),
+                () -> memberSchedulerService.rechargeDailyFreeToken(),
+                TOKEN_TABLE);
+
+        // then
+        TokenPurchase reloadedPurchase = tokenPurchaseRepository.findById(refundablePurchase.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(rechargeWaited).isFalse(),
+                () -> assertThat(readTokenCount(member, TokenType.FREE))
+                        .isEqualTo(TokenService.DAILY_FREE_TOKEN_COUNT - 1),
+                () -> assertThat(readTokenCount(member, TokenType.PAID)).isOne(),
+                () -> assertThat(reloadedPurchase.getRemainingCount()).isOne(),
+                () -> assertThat(reloadedPurchase.isRefundable()).isTrue()
         );
     }
 
@@ -550,6 +768,107 @@ class SystemDesignAnswerServiceTest extends BaseTest {
         assertAll(
                 () -> assertThat(readInterview(systemDesignInterview).getTotalScore()).isEqualTo(50),
                 () -> assertThat(readMemberScore(member)).isEqualTo(150)
+        );
+    }
+
+    // 등급 점수 합이 음수면 회원 점수에서 빼되 0 아래로는 내려가지 않는다. 0 하한은 점수 UPDATE의 SQL(greatest)이 정한다.
+    @Test
+    void 등급_점수_합이_음수여서_0_아래로_내려가면_회원_점수는_0이다() {
+        // given
+        Member belowZero = saveMemberWithTokens(1, 50);
+        SystemDesignInterview belowZeroInterview = interviewTestSupport.saveInterviewWithAnswers(belowZero,
+                List.of(F, F, F, F, F));
+        SystemDesignAnswerDraft belowZeroDraft = prepare(belowZeroInterview, belowZero, MAX_QUESTION_COUNT);
+        Member aboveZero = saveMemberWithTokens(1, 50);
+        SystemDesignInterview aboveZeroInterview = interviewTestSupport.saveInterviewWithAnswers(aboveZero,
+                List.of(D, D, D, C, C));
+        SystemDesignAnswerDraft aboveZeroDraft = prepare(aboveZeroInterview, aboveZero, MAX_QUESTION_COUNT);
+
+        // when
+        answerService.saveLastAnswer(belowZeroDraft, endEvaluation(F, verdicts(0)));
+        answerService.saveLastAnswer(aboveZeroDraft, endEvaluation(C, verdicts(0)));
+
+        // then
+        // F -20 × 6 = -120, D -10 × 3 + C 0 × 3 = -30
+        assertAll(
+                () -> assertThat(readInterview(belowZeroInterview).getTotalScore()).isEqualTo(-120),
+                () -> assertThat(readMemberScore(belowZero)).isZero(),
+                () -> assertThat(readInterview(aboveZeroInterview).getTotalScore()).isEqualTo(-30),
+                () -> assertThat(readMemberScore(aboveZero)).isEqualTo(20)
+        );
+    }
+
+    /**
+     * 마지막 답변 저장이 회원 행을 엔티티로 고치면, 저장하는 사이 커밋된 프로필 수정(닉네임, 프로필 완료)을 저장의 커밋이 처음 읽은 값으로
+     * 되돌린다. 점수만 바꾸는 UPDATE는 다른 컬럼을 쓰지 않는다. 저장을 토큰 차감 직전에 세우고, 프로필 수정이 끝났거나 회원 행 잠금을
+     * 기다리기 시작하면 푼다.
+     */
+    @Test
+    void 마지막_답변을_저장하는_사이_프로필을_바꿔도_바꾼_닉네임과_프로필_완료가_남는다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(1, 100);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+
+        // when
+        raceTestSupport.runWhileTokenChargePaused(member.getId(),
+                () -> answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5))),
+                () -> memberService.updateProfile(new MemberAuth(member.getId()),
+                        new ProfileUpdateRequest(CHANGED_NICKNAME)),
+                MEMBER_TABLE);
+
+        // then
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        assertAll(
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue(),
+                () -> assertThat(reloaded.getScore()).isEqualTo(220)
+        );
+    }
+
+    /**
+     * 반대 방향. 프로필 수정이 회원을 읽은 뒤 마지막 답변 저장이 점수를 더해 커밋하고, 그다음 프로필 수정이 커밋한다. 프로필 수정의 UPDATE가
+     * 모든 컬럼을 쓰면 읽어 둔 옛 점수로 더한 점수를 지운다. 바꾼 컬럼(닉네임, 프로필 완료)만 써야 점수가 남는다.
+     */
+    @Test
+    void 프로필_수정이_회원을_읽은_뒤_면접이_끝나도_더한_점수가_남는다() throws Exception {
+        // given
+        Member member = saveMemberWithTokens(1);
+        SystemDesignInterview systemDesignInterview = interviewTestSupport.saveInterviewWithAnswers(member,
+                List.of(A, A, A, A, A));
+        SystemDesignAnswerDraft draft = prepare(systemDesignInterview, member, MAX_QUESTION_COUNT);
+        CountDownLatch profileRead = new CountDownLatch(1);
+        CountDownLatch lastAnswerSaved = new CountDownLatch(1);
+        ExecutorService profileUpdater = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> profileUpdate = profileUpdater.submit(() -> transactionTemplate.executeWithoutResult(status -> {
+                memberService.updateProfile(new MemberAuth(member.getId()), new ProfileUpdateRequest(CHANGED_NICKNAME));
+                profileRead.countDown();
+                awaitLatch(lastAnswerSaved);
+            }));
+            assertThat(profileRead.await(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+
+            // when
+            answerService.saveLastAnswer(draft, endEvaluation(A, verdicts(5)));
+            lastAnswerSaved.countDown();
+
+            // then
+            assertThat(profileUpdate).succeedsWithin(CONCURRENT_TASK_TIMEOUT);
+        } finally {
+            // 단언이 중간에 실패해도 멈춰 둔 프로필 수정을 풀고 끝나기를 기다려, 다음 테스트에 쓰기가 남지 않게 한다.
+            lastAnswerSaved.countDown();
+            profileUpdater.shutdown();
+            if (!profileUpdater.awaitTermination(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                profileUpdater.shutdownNow();
+            }
+        }
+        Member reloaded = memberRepository.findById(member.getId()).orElseThrow();
+        // A 20 × 6 = 120
+        assertAll(
+                () -> assertThat(reloaded.getScore()).isEqualTo(120),
+                () -> assertThat(reloaded.getNickname()).isEqualTo(CHANGED_NICKNAME),
+                () -> assertThat(reloaded.getProfileCompleted()).isTrue()
         );
     }
 
@@ -1094,6 +1413,17 @@ class SystemDesignAnswerServiceTest extends BaseTest {
 
     private static SystemDesignRequirementItem item(String name, String detail, SystemDesignRequirementSource source) {
         return new SystemDesignRequirementItem(name, detail, source);
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(CONCURRENT_TASK_TIMEOUT.toSeconds(), TimeUnit.SECONDS)) {
+                throw new IllegalStateException("기다리던 신호가 오지 않았습니다.");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     private Member saveMemberWithTokens(int freeTokenCount) {

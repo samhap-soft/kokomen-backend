@@ -17,6 +17,15 @@ import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.StandardEvaluationContext;
 import org.springframework.stereotype.Component;
 
+/**
+ * {@code @DistributedLock} 메서드를 Redisson 락으로 감싼다. 트랜잭션 어드바이저보다 바깥({@code @Order(0)})이라 같은 메서드에
+ * {@code @Transactional}이 있으면 "락 → 트랜잭션 시작 → 본문 → 커밋 → 락 해제" 순서다.
+ *
+ * <p>해제는 본문이 끝난 뒤의 일이라 그 결과를 바꾸지 않는다. 보유 여부를 먼저 묻지 않고 바로 unlock을 시도한다. 보유 확인이 Redis 오류로
+ * 실패해 unlock을 건너뛰면 워치독이 락을 계속 늘려 같은 키의 다음 요청이 모두 막히는데, unlock을 시도하면 Redisson이 그 자리에서 갱신을
+ * 멈춰 실패해도 30초 안에 풀린다. 해제에 실패하면(응답 유실, 이미 만료) ERROR를 남기고, 본문이 성공했으면 결과를 그대로 돌려준다. 본문이
+ * 예외로 끝났으면 그 예외에 해제 실패를 덧붙여 던진다. 이미 커밋된 저장·결제·환불을 해제 실패 때문에 실패로 알리지 않으려는 것이다.
+ */
 @Slf4j
 @Order(0)
 @Aspect
@@ -45,11 +54,25 @@ public class DistributedLockAspect {
             throw new BadRequestException("현재 다른 요청을 처리 중입니다. 잠시 후 다시 시도해주세요.");
         }
 
+        Object result;
         try {
-            return joinPoint.proceed();
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
+            result = joinPoint.proceed();
+        } catch (Throwable methodFailure) {
+            unlock(lock, lockKey, methodFailure);
+            throw methodFailure;
+        }
+        unlock(lock, lockKey, null);
+        return result;
+    }
+
+    private static void unlock(RLock lock, String lockKey, Throwable methodFailure) {
+        try {
+            lock.unlock();
+        } catch (RuntimeException releaseFailure) {
+            log.error("분산 락 해제 실패 - lockKey: {}, 메서드 결과: {}", lockKey,
+                    methodFailure == null ? "성공" : "실패", releaseFailure);
+            if (methodFailure != null) {
+                methodFailure.addSuppressed(releaseFailure);
             }
         }
     }

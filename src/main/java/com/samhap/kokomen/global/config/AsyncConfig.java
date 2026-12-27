@@ -19,8 +19,16 @@ public class AsyncConfig implements AsyncConfigurer {
 
     // 시스템 설계 답변 채점 전용 Bedrock 클라이언트의 최대 연결 수(SystemDesignAnswerBedrockTimeouts.MAX_CONNECTIONS)와 같다.
     public static final int BEDROCK_FLOW_CALLBACK_POOL_SIZE = 100;
-    // 6번째 답변 채점의 전체 호출 상한(SystemDesignAnswerBedrockTimeouts.API_CALL_TIMEOUT, 85초)에 저장·차감·상태 기록 여유를 더했다.
+    // 시작 마감(5초)까지 기다렸다 시작한 6번째 답변 채점이 전체 호출 상한(SystemDesignAnswerBedrockTimeouts.API_CALL_TIMEOUT, 85초)을
+    // 다 쓰고, 저장 메서드가 토큰 락을 기다린(DistributedLock.DEFAULT_WAIT_TIME_SECONDS, 3초) 뒤 저장·차감·상태 기록을 마치는 시간이다.
     public static final Duration BEDROCK_FLOW_CALLBACK_AWAIT_TERMINATION = Duration.ofSeconds(100);
+    /**
+     * Bedrock 실행기 작업의 시작 마감. 제출한 때부터 이 시간 안에 워커가 시작하지 못한 작업은 LLM을 부르지 않고 그 흐름의 실패로 끝낸다.
+     * 요청이 몰려 큐에 쌓인 작업이 폴링 한도를 넘겨 늦게 시작해 LLM을 쓰는 것을 막는다. 100스레드·호출 약 10초면 초당 약 10건이 빠지므로
+     * 큐에 약 50건이 쌓일 때까지는 LLM을 부른다. 평소에는 코어 스레드가 미리 떠 있어 큐 대기가 0이라 걸리지 않는다. 마지막 답변(90번
+     * 폴링)도 같은 값이라 최악이면 5 + 85 + 3 + 저장으로 90초를 몇 초 넘긴다(프론트는 면접 조회로 이어 간다).
+     */
+    public static final Duration BEDROCK_FLOW_START_DEADLINE = Duration.ofSeconds(5);
 
     public ThreadPoolTaskExecutor taskExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
@@ -37,11 +45,13 @@ public class AsyncConfig implements AsyncConfigurer {
     }
 
     /**
-     * 기존 면접(V2) 답변 처리와 시스템 설계 답변 채점(L2·L3)의 워커. 배포(SIGTERM) 때 진행 중이거나 큐에 있는 작업을 끝까지 기다린다.
-     * 기다림은 웹 서버의 우아한 종료 단계(spring.lifecycle.timeout-per-shutdown-phase)가 끝난 뒤 이 빈을 파괴할 때 일어나고 최대
-     * {@link #BEDROCK_FLOW_CALLBACK_AWAIT_TERMINATION}이다. 채점은 늦어도 그 종료 단계 안에 맡겨지고 맡긴 때부터 전체 호출 상한(85초) +
-     * 저장 안에 끝나므로, 컨테이너 종료 유예(docker stop -t, stop_grace_period)를 종료 단계 상한과 이 대기를 더한 것보다 길게 두면 진행 중인
-     * 채점이 끝난다(ShutdownGracePeriodParityTest가 고정한다). 이력서 분석이 돌고 있으면 실행기 생명주기 단계와 이력서 실행기 종료가 이
+     * 기존 면접(V2) 답변 처리와 시스템 설계 답변 채점(L2·L3), 코드 리뷰 평가의 워커. 배포(SIGTERM) 때 진행 중이거나 큐에 있는 작업을 끝까지
+     * 기다린다. 기다림은 웹 서버의 우아한 종료 단계(spring.lifecycle.timeout-per-shutdown-phase)가 끝난 뒤 이 빈을 파괴할 때 일어나고 최대
+     * {@link #BEDROCK_FLOW_CALLBACK_AWAIT_TERMINATION}이다. 채점은 늦어도 그 종료 단계 안에 맡겨지고, 제출 뒤 시작 마감
+     * ({@link #BEDROCK_FLOW_START_DEADLINE}) 안에 시작한 작업만 LLM을 부르며 그 뒤 전체 호출 상한(85초) + 토큰 락 대기(3초) + 저장 안에
+     * 끝난다. 마감을 넘겨 큐에 남은 작업은 LLM 없이 ms 단위로 끝난다. 그래서 컨테이너 종료 유예(docker stop -t, stop_grace_period)를 종료
+     * 단계 상한과 이 대기를 더한 것보다 길게 두면 진행 중인 채점이 끝난다(ShutdownGracePeriodParityTest가 고정한다). V2 본 작업은 호출 상한이
+     * 없는 공용 클라이언트를 써서 이 계산 밖이다. 이력서 분석이 돌고 있으면 실행기 생명주기 단계와 이력서 실행기 종료가 이
      * 실행기보다 먼저 더 기다려 앱 전체 종료가 유예를 넘길 수 있지만, 그때도 채점은 끝나 있다.
      *
      * <p>빈은 등록의 역순으로 파괴되므로, 의존을 선언하지 않으면 워커가 쓰는 자원이 이 실행기가 기다리기 전에 닫힐 수 있다. 실제로 채점 전용

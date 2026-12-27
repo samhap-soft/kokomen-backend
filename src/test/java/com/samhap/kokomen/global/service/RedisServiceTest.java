@@ -95,6 +95,38 @@ class RedisServiceTest extends BaseTest {
         );
     }
 
+    // 진행 락이 그 제출의 값일 때만 상태를 쓴다. 락이 다른 값이거나 없으면(TTL로 풀림) 쓰지 않는다. 만료 시간은 밀리초(PX)로 넘긴다.
+    @Test
+    void 락이_기대한_값일_때만_다른_키에_값과_만료_시간을_쓴다() {
+        // given
+        String lockKey = "test-set-if-lock-held-lock";
+        String key = "test-set-if-lock-held-key";
+        redisService.setValue(key, "before", Duration.ofMinutes(5));
+        redisService.acquireLockWithValue(lockKey, "other", Duration.ofMinutes(5));
+
+        // when
+        boolean otherLock = redisService.setValueIfLockHeld(lockKey, "mine", key, "after", Duration.ofMinutes(5));
+        String afterOtherLock = readValue(key);
+        redisService.deleteKey(lockKey);
+        boolean noLock = redisService.setValueIfLockHeld(lockKey, "mine", key, "after", Duration.ofMinutes(5));
+        String afterNoLock = readValue(key);
+        redisService.acquireLockWithValue(lockKey, "mine", Duration.ofMinutes(5));
+        boolean held = redisService.setValueIfLockHeld(lockKey, "mine", key, "after", Duration.ofMinutes(5));
+
+        // then
+        assertAll(
+                () -> assertThat(otherLock).isFalse(),
+                () -> assertThat(afterOtherLock).isEqualTo("before"),
+                () -> assertThat(noLock).isFalse(),
+                () -> assertThat(afterNoLock).isEqualTo("before"),
+                () -> assertThat(held).isTrue(),
+                () -> assertThat(readValue(key)).isEqualTo("after"),
+                () -> assertThat(redissonClient.getBucket(key, StringCodec.INSTANCE).remainTimeToLive())
+                        .isGreaterThan(Duration.ofMinutes(4).toMillis())
+                        .isLessThanOrEqualTo(Duration.ofMinutes(5).toMillis())
+        );
+    }
+
     @Test
     void 값이_기대한_값일_때만_지운다() {
         // given

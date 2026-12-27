@@ -106,7 +106,8 @@ public class SystemDesignInterviewController {
 
     // 다른 회원 목록에서 여는 끝난 면접의 공개 리포트. 시스템 설계 API 중 이것만 로그인하지 않아도 되고, 누가 보든 같은 응답이다.
     // memberAuth는 지금 쓰지 않지만 기존 다른 회원 결과(/api/v1/interviews/{interviewId}/result)와 같은 모양으로 두어
-    // 조회수·좋아요를 더할 때 쓴다.
+    // 조회수·좋아요를 더할 때 쓴다. 조회수를 Redis로 올리게 되면 면접 목록(InterviewService#findViewCount)도 시스템 설계 행의 Redis 값을
+    // 보게 바꾼다. 지금 목록은 꼬리 질문 흐름이 아닌 행의 Redis를 보지 않는다.
     @GetMapping("/{interviewId}/result")
     public ResponseEntity<SystemDesignPublicReportResponse> findPublicReport(
             @Authentication(required = false) MemberAuth memberAuth,

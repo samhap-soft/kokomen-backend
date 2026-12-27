@@ -6,6 +6,8 @@ import com.samhap.kokomen.global.external.bedrock.BedrockConverseClient;
 import com.samhap.kokomen.global.external.bedrock.BedrockConverseProperties;
 import com.samhap.kokomen.global.fixture.bedrock.BedrockConversePropertiesFixture;
 import com.samhap.kokomen.interview.external.CodeReviewBedrockClient;
+import com.samhap.kokomen.interview.external.CodeReviewLlmMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
@@ -24,6 +26,8 @@ class CodeReviewBedrockWiringTest {
             .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class))
             .withPropertyValues(BedrockConversePropertiesFixture.propertyValues(PROPERTIES))
             .withUserConfiguration(AwsConfig.class, SystemDesignBedrockWiringTest.TestBeans.class)
+            .withBean(SimpleMeterRegistry.class)
+            .withBean(CodeReviewLlmMetrics.class)
             .withBean(CodeReviewBedrockClient.class);
 
     @Test

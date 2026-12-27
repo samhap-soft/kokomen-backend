@@ -161,17 +161,19 @@ public class InterviewService {
         return qurQuestionCount;
     }
 
-    // 코드 리뷰 면접은 다른 회원이 결과를 볼 수 없어(기존 결과 조회가 거절한다) 조회수가 늘지 않는다. Redis를 보지 않고 면접 행의 값을 쓴다.
+    // Redis 조회수는 기존 다른 회원 결과 조회만 올리고, 그 조회(readInterview)는 꼬리 질문 흐름 타입만 받는다. 그래서 시스템 설계·코드 리뷰처럼
+    // 꼬리 질문 흐름이 아닌 면접은 Redis 키가 생기지 않는다. Redis를 보지 않고 면접 행의 값을 쓴다. 시스템 설계 공개 리포트에 조회수를 더하면
+    // 여기도 Redis 값을 보게 바꾼다(SystemDesignInterviewController#findPublicReport 주석).
     private Long findViewCount(Interview interview) {
-        if (interview.isCodeReview()) {
+        if (!interview.getInterviewType().isTailQuestionFlow()) {
             return interview.getViewCount();
         }
         return interviewViewCountService.findViewCount(interview);
     }
 
-    // 코드 리뷰 면접에는 답변 메모가 없다(메모는 기존 면접의 answer 행에 붙는다). 메모 쿼리를 보내지 않는다.
+    // 답변 메모는 기존 면접의 answer 행에 붙는다. 꼬리 질문 흐름이 아닌 면접(시스템 설계, 코드 리뷰)에는 메모가 없어 메모 쿼리를 보내지 않는다.
     private int countSubmittedAnswerMemos(Interview interview) {
-        if (interview.isCodeReview()) {
+        if (!interview.getInterviewType().isTailQuestionFlow()) {
             return 0;
         }
         return Math.toIntExact(answerMemoRepository.countByAnswerQuestionInterviewAndAnswerMemoState(interview,
@@ -179,7 +181,7 @@ public class InterviewService {
     }
 
     private Boolean hasTempAnswerMemo(Interview interview) {
-        if (interview.isCodeReview()) {
+        if (!interview.getInterviewType().isTailQuestionFlow()) {
             return false;
         }
         return answerMemoRepository.existsByAnswerQuestionInterviewAndAnswerMemoState(interview, AnswerMemoState.TEMP);
@@ -280,7 +282,7 @@ public class InterviewService {
     }
 
     private int countSubmittedAndPublicAnswerMemos(Interview interview) {
-        if (interview.isCodeReview()) {
+        if (!interview.getInterviewType().isTailQuestionFlow()) {
             return 0;
         }
         return Math.toIntExact(

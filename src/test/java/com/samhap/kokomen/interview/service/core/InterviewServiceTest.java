@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
@@ -1504,6 +1506,72 @@ class InterviewServiceTest extends BaseTest {
                 () -> assertThat(memoStatements).isZero(),
                 () -> verify(redissonClient, never()).getBucket(
                         startsWith(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX), any(Codec.class)),
+                () -> assertThat(mine)
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount,
+                                InterviewSummaryResponse::hasTempAnswerMemo)
+                        .containsExactly(tuple(finished.getId(), 0L, 0, false),
+                                tuple(inProgress.getId(), null, null, null)),
+                () -> assertThat(ofOtherMember.interviewSummaries())
+                        .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
+                                InterviewSummaryResponse::submittedAnswerMemoCount)
+                        .containsExactly(tuple(finished.getId(), 0L, 0))
+        );
+    }
+
+    // 시스템 설계 면접에도 조회수(기존 다른 회원 결과 조회만 올린다)와 답변 메모(기존 answer 행에 붙는다)가 없다. 목록의 시스템 설계 행도 코드
+    // 리뷰 행처럼 조회수를 Redis에서 찾지 않고 메모 쿼리를 보내지 않는다. 값은 전과 같다: 끝난 행은 조회수가 면접 행의 값(0)이고 메모는
+    // 0·없음, 진행 중인 행은 null이다. 같은 테스트의 기존 면접 행은 전처럼 Redis와 메모 쿼리를 써서, 0 단언이 늘 0인 측정이 아님을 보인다.
+    @Test
+    void 목록의_시스템_설계_행은_조회수_Redis와_답변_메모_쿼리_없이_같은_값을_준다() {
+        // given
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Member readerMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        Interview inProgress = interviewRepository.save(InterviewFixtureBuilder.systemDesign().member(member).build());
+        saveSystemDesignInterview(inProgress, 3, 2);
+        Interview finished = interviewRepository.save(InterviewFixtureBuilder.systemDesign()
+                .member(member)
+                .interviewState(InterviewState.FINISHED)
+                .totalScore(30)
+                .finishedAt(LocalDateTime.now())
+                .build());
+        saveSystemDesignInterview(finished, 6, 6);
+        Member tailQuestionMember = memberRepository.save(MemberFixtureBuilder.builder().build());
+        RootQuestion rootQuestion = rootQuestionRepository.save(RootQuestionFixtureBuilder.builder().build());
+        Interview tailQuestionInterview = interviewRepository.save(InterviewFixtureBuilder.builder()
+                .member(tailQuestionMember)
+                .rootQuestion(rootQuestion)
+                .interviewState(InterviewState.FINISHED)
+                .build());
+        PageRequest pageRequest = PageRequest.of(0, 10, Sort.by(Direction.DESC, "id"));
+        long memoStatementsBefore = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST);
+
+        // when
+        List<InterviewSummaryResponse> mine = interviewService.findMyInterviews(new MemberAuth(member.getId()), null,
+                pageRequest);
+        InterviewSummaryResponses ofOtherMember = interviewService.findOtherMemberInterviews(member.getId(),
+                new MemberAuth(readerMember.getId()), pageRequest);
+        long memoStatements = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST) - memoStatementsBefore;
+        long tailQuestionMemoStatementsBefore = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST);
+        interviewService.findMyInterviews(new MemberAuth(tailQuestionMember.getId()), null, pageRequest);
+        interviewService.findOtherMemberInterviews(tailQuestionMember.getId(), new MemberAuth(readerMember.getId()),
+                pageRequest);
+        long tailQuestionMemoStatements = performanceSchemaProbe.countStatements(ANSWER_MEMO_DIGEST)
+                - tailQuestionMemoStatementsBefore;
+
+        // then
+        assertAll(
+                () -> assertThat(memoStatements).isZero(),
+                () -> assertThat(tailQuestionMemoStatements).isPositive(),
+                () -> verify(redissonClient, never()).getBucket(
+                        eq(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX + inProgress.getId()),
+                        any(Codec.class)),
+                () -> verify(redissonClient, never()).getBucket(
+                        eq(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX + finished.getId()),
+                        any(Codec.class)),
+                () -> verify(redissonClient, atLeastOnce()).getBucket(
+                        eq(InterviewViewCountService.INTERVIEW_VIEW_COUNT_KEY_PREFIX + tailQuestionInterview.getId()),
+                        any(Codec.class)),
                 () -> assertThat(mine)
                         .extracting(InterviewSummaryResponse::interviewId, InterviewSummaryResponse::interviewViewCount,
                                 InterviewSummaryResponse::submittedAnswerMemoCount,

@@ -3,6 +3,7 @@ package com.samhap.kokomen.global.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
+import com.samhap.kokomen.global.annotation.DistributedLock;
 import com.samhap.kokomen.interview.external.SystemDesignAnswerBedrockTimeouts;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
@@ -36,6 +37,26 @@ class AsyncConfigTest {
         } finally {
             executor.shutdown();
         }
+    }
+
+    // 배포 때 큐에 있던 채점도 종료 대기 안에 끝나야 한다. 시작 마감까지 기다렸다 시작한 채점이 호출 상한을 다 쓰고, 저장 메서드가 토큰 락을
+    // 기다린 뒤 저장해도 종료 대기 안이다. 저장 여유는 저장·차감·상태 기록에 잡은 값이다.
+    @Test
+    void 시작_마감과_채점_호출_상한과_토큰_락_대기와_저장_여유를_더해도_채점_실행기의_종료_대기를_넘지_않는다() {
+        // given
+        Duration saveMargin = Duration.ofSeconds(5);
+
+        // when
+        Duration worstCase = AsyncConfig.BEDROCK_FLOW_START_DEADLINE
+                .plus(SystemDesignAnswerBedrockTimeouts.API_CALL_TIMEOUT)
+                .plusSeconds(DistributedLock.DEFAULT_WAIT_TIME_SECONDS)
+                .plus(saveMargin);
+
+        // then
+        assertAll(
+                () -> assertThat(AsyncConfig.BEDROCK_FLOW_START_DEADLINE).isEqualTo(Duration.ofSeconds(5)),
+                () -> assertThat(worstCase).isLessThanOrEqualTo(AsyncConfig.BEDROCK_FLOW_CALLBACK_AWAIT_TERMINATION)
+        );
     }
 
     // 끝까지 기다렸는지와 함께, 인터럽트로 작업을 끊지 않았는지(진행 중인 채점을 버리지 않는지) 본다.
