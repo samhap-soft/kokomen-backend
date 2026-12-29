@@ -1,0 +1,2 @@
+# 코드 리뷰 시드 문제 픽스처는 마이그레이션(CHAR(10)로 만든 문자열)과 바이트까지 비교한다. 체크아웃 설정(core.autocrlf)과 상관없이 LF로 둔다.
+src/test/resources/codereview/order-service-*.txt text eol=lf

@@ -38,6 +38,7 @@ import com.samhap.kokomen.global.fixture.token.TokenFixtureBuilder;
 import com.samhap.kokomen.interview.domain.Interview;
 import com.samhap.kokomen.interview.domain.InterviewMode;
 import com.samhap.kokomen.interview.domain.InterviewState;
+import com.samhap.kokomen.interview.domain.InterviewType;
 import com.samhap.kokomen.interview.domain.Question;
 import com.samhap.kokomen.interview.domain.RootQuestion;
 import com.samhap.kokomen.interview.external.dto.response.SupertoneResponse;
@@ -503,6 +504,7 @@ class InterviewControllerTest extends BaseControllerTest {
                 [
                 	{
                 		"interview_id": %d,
+                		"interview_type": "CATEGORY_BASED",
                 		"interview_state": "%s",
                 		"interview_mode": "TEXT",
                 		"interview_category": "%s",
@@ -518,6 +520,7 @@ class InterviewControllerTest extends BaseControllerTest {
                 	},
                 	{
                 		"interview_id": %d,
+                		"interview_type": "CATEGORY_BASED",
                 		"interview_state": "%s",
                 		"interview_mode": "TEXT",
                 		"interview_category": "%s",
@@ -563,6 +566,8 @@ class InterviewControllerTest extends BaseControllerTest {
                         ),
                         responseFields(
                                 fieldWithPath("[].interview_id").description("면접 ID"),
+                                fieldWithPath("[].interview_type").description(
+                                        "면접 유형 " + Arrays.asList(InterviewType.values())),
                                 fieldWithPath("[].interview_state").description(
                                         "면접 상태 " + Arrays.asList(InterviewState.values())),
                                 fieldWithPath("[].interview_category").description("면접 카테고리"),
@@ -666,6 +671,7 @@ class InterviewControllerTest extends BaseControllerTest {
                     "interview_summaries": [
                         {
                             "interview_id": %d,
+                            "interview_type": "CATEGORY_BASED",
                             "interview_category": "%s",
                             "interview_mode": "TEXT",
                             "root_question": "%s",
@@ -678,6 +684,7 @@ class InterviewControllerTest extends BaseControllerTest {
                         },
                         {
                             "interview_id": %d,
+                            "interview_type": "CATEGORY_BASED",
                             "interview_category": "%s",
                             "interview_mode": "TEXT",
                             "root_question": "%s",
@@ -729,6 +736,8 @@ class InterviewControllerTest extends BaseControllerTest {
                         ),
                         responseFields(
                                 fieldWithPath("interview_summaries[].interview_id").description("면접 ID"),
+                                fieldWithPath("interview_summaries[].interview_type").description(
+                                        "면접 유형 " + Arrays.asList(InterviewType.values())),
                                 fieldWithPath("interview_summaries[].interview_category").description("면접 카테고리"),
                                 fieldWithPath("interview_summaries[].interview_mode").description(
                                         "인터뷰 모드 (TEXT, VOICE)"),
@@ -843,6 +852,7 @@ class InterviewControllerTest extends BaseControllerTest {
                     "interview_summaries": [
                         {
                             "interview_id": %d,
+                            "interview_type": "CATEGORY_BASED",
                             "interview_category": "%s",
                             "interview_mode": "TEXT",
                             "root_question": "%s",
@@ -855,6 +865,7 @@ class InterviewControllerTest extends BaseControllerTest {
                         },
                         {
                             "interview_id": %d,
+                            "interview_type": "CATEGORY_BASED",
                             "interview_category": "%s",
                             "interview_mode": "TEXT",
                             "root_question": "%s",
@@ -900,6 +911,8 @@ class InterviewControllerTest extends BaseControllerTest {
                         ),
                         responseFields(
                                 fieldWithPath("interview_summaries[].interview_id").description("면접 ID"),
+                                fieldWithPath("interview_summaries[].interview_type").description(
+                                        "면접 유형 " + Arrays.asList(InterviewType.values())),
                                 fieldWithPath("interview_summaries[].interview_category").description("면접 카테고리"),
                                 fieldWithPath("interview_summaries[].interview_mode").description(
                                         "인터뷰 모드 (TEXT, VOICE)"),
@@ -924,12 +937,12 @@ class InterviewControllerTest extends BaseControllerTest {
     @Test
     void 자신의_인터뷰_결과_조회() throws Exception {
         // given
-        Member member = memberRepository.save(MemberFixtureBuilder.builder().build());
+        // 이 면접(-30점)을 끝내기 전 점수가 100이었던 회원이다. 면접을 끝낸 뒤의 점수 70으로 저장한다.
+        Member member = memberRepository.save(MemberFixtureBuilder.builder().score(70).build());
         MockHttpSession session = new MockHttpSession();
         session.setAttribute("MEMBER_ID", member.getId());
         RootQuestion rootQuestion = rootQuestionRepository.save(
                 RootQuestionFixtureBuilder.builder().content("자바의 특징은 무엇인가요?").build());
-        member.addScore(100);
         Interview interview = interviewRepository.save(
                 InterviewFixtureBuilder.builder().member(member).rootQuestion(rootQuestion).build());
         Question question1 = questionRepository.save(
@@ -961,8 +974,6 @@ class InterviewControllerTest extends BaseControllerTest {
 
         interview.evaluate("제대로 좀 공부 해라.", -30);
         interviewRepository.save(interview);
-        member.addScore(-30);
-        memberRepository.save(member);
 
         // Add reference answers from other members for the same root question
         Member otherMember1 = memberRepository.save(MemberFixtureBuilder.builder().nickname("김철수").build());

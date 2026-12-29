@@ -16,6 +16,12 @@ public record BedrockConverseProperties(
         @NotNull Integer resumeEvaluationMaxTokens,
         @NotNull Float evaluationTemperature,
         @NotNull Float generationTemperature,
-        @NotNull Float feedbackTemperature
+        @NotNull Float feedbackTemperature,
+        @NotNull Integer systemDesignRequirementMaxTokens,
+        @NotNull Integer systemDesignAnswerMaxTokens,
+        @NotNull Integer systemDesignEndMaxTokens,
+        @NotNull Integer codeReviewReviewMaxTokens,
+        @NotNull Integer codeReviewAnswerMaxTokens,
+        @NotNull Integer codeReviewEndMaxTokens
 ) {
 }

@@ -34,7 +34,7 @@ docker compose -f test.yml up -d
 ## Architecture
 
 ### Key Technologies
-- Java 17, Spring Boot 3.x
+- Java 25, Spring Boot 4.1 (Jackson 3, Gradle 9)
 - MySQL 8.0 (Primary DB), Redis/Valkey (Session & Cache, Redisson for distributed locks)
 - OpenAI GPT-4 / AWS Bedrock for AI features
 - Supertone for TTS (voice mode)
@@ -86,6 +86,8 @@ interview/service/
 ├── resume/     # ResumeBasedInterviewService, ResumeContentService
 ├── social/     # InterviewLikeService, InterviewViewCountService
 ├── infra/      # InterviewSchedulerService, InterviewProceedBedrockFlowAsyncService
+├── systemdesign/       # System design interview services (non-facade)
+├── codereview/         # Code review interview services (non-facade)
 └── dto/
 ```
 
@@ -146,9 +148,15 @@ Tests require MySQL and Redis containers:
 Start with: `docker compose -f test.yml up -d`
 
 ### Test Base Classes
-- **`BaseTest`**: `@SpringBootTest` with `@ActiveProfiles("test")`, mocks external services (GPT, S3, Supertone, Tosspayments, OAuth clients, Bedrock), spies on Redis. Uses real MySQL container + `MySQLDatabaseCleaner`.
+- **`BaseTest`**: `@SpringBootTest` with `@ActiveProfiles({"common-test", "test"})`, mocks external services (GPT, S3, Supertone, Tosspayments, OAuth clients, Bedrock), spies on Redis. Uses real MySQL container + `MySQLDatabaseCleaner`.
 - **`BaseControllerTest`**: Extends BaseTest, adds MockMvc with RestDocs configuration.
-- **`DocsTest`**: `@ActiveProfiles("docs")`, uses H2 in-memory DB with `@Transactional`. For lightweight REST Docs generation without Docker.
+- **`DocsTest`**: `@ActiveProfiles({"common-test", "docs"})`, uses H2 in-memory DB with `@Transactional`. For lightweight REST Docs generation without Docker.
+
+### Test Configuration
+- Tests load the main `application.yml` (+ `application-common.yml`) as-is, so production behavior settings such as `spring.jpa.open-in-view: false` apply. `src/test/resources/application-common-test.yml` overrides only test-specific values (hosts, secrets, lazy-initialization, H2 for `docs`).
+- Never add `src/test/resources/application.yml`: it shadows the main file on the classpath and silently drops every production setting from tests. `ProductionConfigParityTest` guards this.
+- A key that tests must deliberately set differently goes into `ProductionConfigParityTest.INTENTIONAL_OVERRIDES` with the reason; the test also fails when an entry there goes stale.
+- Tests inherit `management.server.port: 8081`, so actuator endpoints run on a separate management server and MockMvc gets 404 for `/actuator/**`. A test that needs them must override `management.server.port` itself.
 
 ## Environment Variables
 

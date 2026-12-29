@@ -1,0 +1,70 @@
+{
+  "interview_id": 910001,
+  "interview_type": "CODE_REVIEW",
+  "difficulty": "BASIC",
+  "problem": {
+    "title": "주문 생성 API 추가",
+    "description": "회원이 여러 상품을 한 번에 주문하는 기능을 추가했습니다.\n\n요구사항\n- 상품별 수량은 1개 이상이어야 합니다.\n- 없는 상품을 주문하면 \"상품을 찾을 수 없습니다.\"라는 안내를 보여 줍니다.\n- 재고보다 많이 주문할 수 없습니다.\n- 쿠폰은 주문한 회원이 가진 것이어야 하고, 한 번만 쓸 수 있습니다.\n- 쿠폰을 적용해도 결제 금액은 0원보다 작아지지 않습니다.\n- 쿠폰을 적용하기 전 상품 금액이 50,000원 이상이면 배송비가 무료이고, 그렇지 않으면 배송비 3,000원을 더합니다.\n- 주문 저장 중 문제가 생기면 재고와 쿠폰은 주문 전 상태로 돌아가야 합니다.",
+    "file_name": "OrderService.java",
+    "language": "JAVA",
+    "code": "package com.kokomen.order;\n\nimport java.util.ArrayList;\nimport java.util.List;\n\nimport org.springframework.stereotype.Service;\n\n@Service\npublic class OrderService {\n\n    private final ProductRepository productRepository;\n    private final OrderRepository orderRepository;\n    private final CouponRepository couponRepository;\n\n    public OrderService(ProductRepository productRepository,\n                        OrderRepository orderRepository,\n                        CouponRepository couponRepository) {\n        this.productRepository = productRepository;\n        this.orderRepository = orderRepository;\n        this.couponRepository = couponRepository;\n    }\n\n    public Order createOrder(Long memberId, List<OrderItemRequest> items, Long couponId) {\n        List<OrderItem> orderItems = new ArrayList<>();\n        int totalPrice = 0;\n\n        for (OrderItemRequest item : items) {\n            Product product = productRepository.findById(item.getProductId()).get();\n\n            if (product.getStock() < item.getQuantity()) {\n                throw new IllegalStateException(\"재고가 부족합니다.\");\n            }\n            product.setStock(product.getStock() - item.getQuantity());\n            productRepository.save(product);\n\n            totalPrice += product.getPrice() * item.getQuantity();\n            orderItems.add(new OrderItem(product.getId(), item.getQuantity(), product.getPrice()));\n        }\n\n        if (couponId != null) {\n            Coupon coupon = couponRepository.findById(couponId).orElse(null);\n            if (coupon != null) {\n                totalPrice -= coupon.getDiscountAmount();\n                coupon.setUsed(true);\n                couponRepository.save(coupon);\n            }\n        }\n\n        if (totalPrice >= 50000) {\n            totalPrice -= 0;\n        } else {\n            totalPrice += 3000;\n        }\n\n        Order order = new Order(memberId, orderItems, totalPrice);\n        try {\n            return orderRepository.save(order);\n        } catch (Exception e) {\n            e.printStackTrace();\n            return null;\n        }\n    }\n}"
+  },
+  "prev_questions_and_answers": [
+    {
+      "question_id": 1,
+      "question": "같은 상품을 두 사람이 동시에 마지막 1개를 주문하면 어떻게 되나요?",
+      "answer": "두 요청이 동시에 30줄의 재고 검사를 통과하면 둘 다 재고를 줄여서 마지막 1개를 두 번 팔 수 있어요. 비관적 락이나 조건부 UPDATE로 막겠어요."
+    },
+    {
+      "question_id": 2,
+      "question": "쿠폰을 적용하는 부분에서, 이 요청을 보낸 회원과 쿠폰 사이의 관계는 어떻게 확인되고 있나요?",
+      "answer": "쿠폰을 찾은 뒤 회원 id와 쿠폰 소유자를 비교하고, 이미 쓴 쿠폰이면 예외를 던지겠어요."
+    },
+    {
+      "question_id": 3,
+      "question": "23줄에 트랜잭션을 붙이면 저장에 실패했을 때 재고가 정말 되돌아갈까요? 메서드 끝부분까지 같이 봐 주세요.",
+      "answer": "catch에서 예외를 삼키고 null을 돌려주면 트랜잭션이 롤백되지 않아요. 예외를 그대로 던지겠어요."
+    }
+  ],
+  "cur_question_count": 4,
+  "max_question_count": 4,
+  "interview_state": "FINISHED",
+  "stage": "FOLLOW_UP",
+  "review": {
+    "comments": [
+      {
+        "start_line": 23,
+        "end_line": 23,
+        "body": "트랜잭션이 없어서 주문 저장에 실패해도 줄인 재고와 쓴 쿠폰이 되돌아가지 않아요.",
+        "comment_id": 2
+      },
+      {
+        "start_line": 28,
+        "end_line": 28,
+        "body": "없는 상품이면 get()에서 NoSuchElementException이 나서 500이 돼요.",
+        "comment_id": 3
+      },
+      {
+        "start_line": 37,
+        "end_line": 37,
+        "body": "주문 시점의 가격을 OrderItem에 저장하면 나중에 가격이 바뀌었을 때 틀려요.",
+        "comment_id": 4
+      },
+      {
+        "start_line": 41,
+        "end_line": 45,
+        "body": "쿠폰이 주문한 회원의 것인지, 이미 쓴 쿠폰인지 확인하지 않아요.",
+        "comment_id": 1
+      },
+      {
+        "start_line": 49,
+        "end_line": 53,
+        "body": "50000과 3000은 상수로 빼 주세요.",
+        "comment_id": 5
+      }
+    ],
+    "summary": "트랜잭션과 쿠폰 검증을 중심으로 봤어요."
+  },
+  "cur_question_id": null,
+  "cur_question": null
+}

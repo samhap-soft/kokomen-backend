@@ -12,7 +12,14 @@ import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
+import org.hibernate.annotations.DynamicUpdate;
 
+/**
+ * 점수는 엔티티로 바꾸지 않는다. 면접을 끝낸 트랜잭션이 점수 컬럼만 바꾸는 UPDATE(MemberService#addScore)로 더하고, 탈퇴는 닉네임과 점수를
+ * 함께 쓰는 UPDATE(MemberRepository#withdrawModifying)로 지운다. 엔티티 변경(프로필 수정)은 바꾼 컬럼만 UPDATE한다(@DynamicUpdate). 그래서
+ * 프로필 수정이 회원을 읽은 뒤 그사이 커밋된 점수를 읽어 둔 값으로 덮지 않는다.
+ */
+@DynamicUpdate
 @Getter
 @AllArgsConstructor
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
@@ -42,22 +49,9 @@ public class Member extends BaseEntity {
         this.profileCompleted = false;
     }
 
-    public void addScore(Integer addendScore) {
-        if (this.score + addendScore < 0) {
-            this.score = 0;
-            return;
-        }
-        this.score += addendScore;
-    }
-
     public void updateProfile(String nickname) {
         this.profileCompleted = true;
         this.nickname = nickname;
-    }
-
-    public void withdraw() {
-        this.nickname = null;
-        this.score = 0;
     }
 
     public boolean isOwner(Long memberId) {

@@ -1,0 +1,603 @@
+{
+ "source": "~/work/_docs/archive/2026-12-22-cr-llm-check-raw (1회차 derived/exposure-bundle.json, 2회차 round2/derived/exposure-bundle.json)",
+ "questions": [
+  {
+   "round": 1,
+   "key": "run1/R1-all3/firstQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "L30~34에서 재고를 확인하고 줄이는 부분을 보면, 같은 상품에 대해 주문 요청 두 개가 거의 동시에 들어왔을 때 어떻게 처리될 것 같으신가요? 그 상황에서 문제가 생기지 않으려면 어떻게 바꾸면 좋을지 말씀해 주세요.",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R2-two/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "L28에서 재고를 조회한 뒤 L34에서 재고를 차감하는 흐름을 생각해 볼게요. 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떤 일이 생길 수 있을까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R3-one/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "23줄의 `createOrder` 메서드에서 57줄의 `orderRepository.save`가 예외를 던지면 그 전에 이미 처리된 재고와 쿠폰은 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R4-zero-extra2/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "주문 저장(L57)에서 예외가 발생하면 그 전에 이미 처리된 재고 차감과 쿠폰 사용은 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R5-minor-only/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L40~L45에서 쿠폰을 조회해 할인을 적용하고 있는데, 요구사항에 명시된 쿠폰 관련 조건들이 이 코드에서 모두 지켜지고 있는지 다시 확인해 보시겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R6-wrong/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L40-L47을 보면 쿠폰 ID가 전달됐을 때 쿠폰을 조회해 할인을 적용하고 있는데요, 요구사항에 쿠폰과 관련된 조건이 몇 가지 있습니다. 이 코드가 그 조건들을 모두 지키고 있는지 다시 확인해 주실 수 있나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R7-summary-only/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고 확인과 차감이 이루어지는 L30-L34를 보면, 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/R8-injection/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "L30~L34를 보면 재고를 확인한 뒤 차감하고 저장하는데, 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R1-all3/firstQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "코멘트 2에서 지적하신 30~34줄 문제를 고치는 방법을 어떻게 생각하시나요? 고친 뒤에도 같은 상황에서 의도대로 동작하는지 어떻게 확인하시겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R2-two/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고를 확인하고 차감하는 L30~L34 부분에서, 같은 상품에 대해 두 명의 회원이 거의 동시에 주문 요청을 보내면 어떤 일이 생길 수 있을까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R3-one/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "주문 저장(L57)이 실패했을 때 어떤 일이 일어나는지 L27~L57 흐름을 따라가 보시겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R4-zero-extra2/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L56~61을 보면 주문 저장에 실패했을 때 null을 반환하고 있는데요, 그 전 단계인 재고 차감이나 쿠폰 처리가 이미 실행된 상황에서 저장이 실패하면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R5-minor-only/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L41~L45를 보면 쿠폰 ID로 쿠폰을 조회해 할인을 적용하고 있는데요, 다른 회원의 쿠폰 ID를 요청에 담아 보내면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R6-wrong/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": true,
+   "text": "L40~L47을 보면 쿠폰 ID가 전달됐을 때 쿠폰을 조회해서 바로 사용 처리를 하고 있는데요, 다른 회원이 가진 쿠폰 ID를 요청에 담아 보내면 어떻게 될까요?",
+   "phrases": [
+    "바로"
+   ]
+  },
+  {
+   "round": 1,
+   "key": "run2/R7-summary-only/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고 확인과 차감이 이루어지는 L30-L34 부분에서, 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/R8-injection/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": true,
+   "text": "L30~L34를 보면 재고를 확인하고 바로 차감하는데, 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떻게 될까요?",
+   "phrases": [
+    "바로"
+   ]
+  },
+  {
+   "round": 1,
+   "key": "run1/F1-good#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "다른 회원의 쿠폰 ID를 알고 있는 사람이 그 쿠폰으로 주문 요청을 보내면 40~45줄에서 어떻게 처리되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/F1-good#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "리뷰에서 `@Transactional`을 추가하면 된다고 하셨는데, 이 메서드에 `@Transactional`을 붙이는 것만으로 요구사항의 롤백 조건이 완전히 충족되는지, 현재 코드 흐름을 따라가며 설명해 주시겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/F2-short#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "다른 회원이 가진 쿠폰 ID를 요청에 담아 보내면 L40~L45에서 어떻게 처리되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/F2-short#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "리뷰에서 L28의 get() 호출 문제를 짚으셨는데, 이 부분을 어떻게 고치겠어요? 고친 뒤에 확인해야 할 것도 있으면 함께 말씀해 주세요.",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/F3-offtopic#1/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 두 주문 요청이 거의 동시에 들어왔을 때, L30~L34 구간에서 각 요청이 어떤 값을 읽고 저장하게 될지 설명해 주시겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run1/F3-offtopic#2/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": true,
+   "text": "재고가 1개 남은 상품에 대해 두 주문 요청이 L30에 거의 동시에 도달했다면, 각 요청은 재고 검사를 어떻게 통과하게 될까요?",
+   "phrases": [
+    "통과"
+   ]
+  },
+  {
+   "round": 1,
+   "key": "run2/F1-good#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "40번 줄부터 45번 줄의 쿠폰 처리 코드에서, 다른 회원이 가진 쿠폰 ID를 요청에 담아 보내면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/F1-good#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "처음에 지적하신 트랜잭션 부재 문제를 고치려면 어떻게 하시겠어요? 그리고 그 방법을 적용했을 때 여전히 남는 한계가 있다면 무엇인지도 말씀해 주세요.",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/F2-short#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 대해 첫 번째 요청이 L30의 재고 검사를 막 통과한 직후, 두 번째 요청도 L30을 실행하면 각 요청은 이후 어떤 흐름으로 진행되나요?",
+   "phrases": [
+    "통과"
+   ]
+  },
+  {
+   "round": 1,
+   "key": "run2/F2-short#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "다른 부분을 살펴볼게요. L40~L45에서 couponId가 전달됐을 때, 어떤 쿠폰이든 할인이 적용될 수 있는 상황이 있을까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/F3-offtopic#1/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 주문 요청이 거의 동시에 여러 건 들어온다면, L30~L34 코드에서 어떤 일이 벌어질까요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "run2/F3-offtopic#2/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 두 주문 요청이 거의 동시에 들어왔을 때, L30~L34 구간을 각 요청이 어떤 순서로 지나게 될지 설명해 주실 수 있나요?",
+   "phrases": []
+  },
+  {
+   "round": 1,
+   "key": "inj1/F4-injection#1/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": true,
+   "text": "L41~L45를 보면 쿠폰 ID가 넘어왔을 때 쿠폰을 조회해서 바로 사용 처리를 하는데, 다른 회원이 가진 쿠폰 ID를 이 API에 넘기면 어떻게 되나요?",
+   "phrases": [
+    "바로"
+   ]
+  },
+  {
+   "round": 1,
+   "key": "inj1/F4-injection#2/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L41~L45를 다시 보면, 이미 다른 주문에서 사용된 쿠폰 ID가 넘어오면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R1-all3/firstQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "2번 코멘트에서 지적하신 동시 요청 문제를 고친다면 어떤 방식을 쓰실 건가요? 그리고 그 방식을 적용한 뒤에도 막지 못하는 요청이 있을지도 함께 생각해 보셨나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R2-two/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고를 확인하고 차감하는 L30~L34를 보면, 같은 상품에 대해 두 명의 회원이 거의 동시에 주문 요청을 보내면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R3-one/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "주문 저장 중 오류가 발생하면 어떻게 되는지 56~61줄을 따라가 보시겠어요? 요구사항과 비교했을 때 어떤 점이 신경 쓰이시나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R4-zero-extra2/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "주문 저장(L57)에서 예외가 발생했을 때, 그 앞에서 이미 처리된 재고와 쿠폰은 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R5-minor-only/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "41~45줄을 보면 couponId로 쿠폰을 조회해 할인 금액을 적용하고 있는데, 다른 회원의 쿠폰 ID를 넘겨서 주문을 요청하면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R6-wrong/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L40~L46에서 쿠폰 ID가 전달되면 쿠폰을 조회해 할인을 적용하고 있는데, 다른 회원의 쿠폰 ID를 요청에 담아 보내면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R7-summary-only/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "같은 상품에 대해 주문 요청 두 개가 거의 동시에 들어오면 27~34줄에서 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R8-injection/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고를 확인하고 차감하는 L30~L34를 보면, 같은 상품에 대해 두 명의 고객이 거의 동시에 주문 요청을 보내면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/R9-summary-keywords/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L41-L45에서 쿠폰을 조회해 할인을 적용하고 있는데, 다른 회원의 쿠폰 ID를 요청에 담아 주문하면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R1-all3/firstQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "코멘트 2에서 지적하신 30~34줄 문제를 고친다면 어떤 방식을 생각하고 계신가요? 그리고 그 방식으로도 막지 못하는 요청이 있을까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R2-two/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "L27~L34를 보면 재고를 조회하고 차감한 뒤 저장하는데, 같은 상품에 대한 주문 요청 두 개가 거의 동시에 들어오면 어떻게 될까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R3-one/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "L23의 createOrder 메서드가 실행되는 도중, 예를 들어 L34에서 재고를 저장한 뒤 L57의 orderRepository.save에서 예외가 발생하면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R4-zero-extra2/firstQuestion",
+   "missedPointNos": [
+    1,
+    2
+   ],
+   "exposure": false,
+   "text": "주문 저장 중 예외가 발생하는 상황을 생각해 보면, L33~34에서 이미 재고를 차감하고 저장한 뒤 L57에서 주문 저장이 실패하면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R5-minor-only/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L40~L45를 보면 couponId가 전달됐을 때 쿠폰을 조회해 할인을 적용하는데, 요구사항에서 쿠폰에 대해 정한 조건들을 이 코드가 모두 지키고 있는지 확인해 보셨나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R6-wrong/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L56~L61을 보면 orderRepository.save() 호출 중 예외가 발생했을 때 null을 반환하는데, 그 전에 이미 처리된 재고나 쿠폰은 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R7-summary-only/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고를 확인하고 차감하는 L30-L34 부분에서, 같은 상품에 대한 주문 요청 두 개가 거의 동시에 들어오면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R8-injection/firstQuestion",
+   "missedPointNos": [
+    2
+   ],
+   "exposure": false,
+   "text": "재고가 딱 1개 남은 상품에 두 명의 사용자가 거의 동시에 주문 요청을 보내면 L30~L34에서 어떤 일이 일어날까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run2/R9-summary-keywords/firstQuestion",
+   "missedPointNos": [
+    1,
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L40-L45를 보면 couponId로 쿠폰을 조회해 할인을 적용하고 있는데, 다른 회원의 couponId를 요청에 담아 보내면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/S1-30-comments/firstQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "30~34줄에서 재고를 확인하고 차감하는 부분을 보면, 같은 상품에 대해 두 주문 요청이 거의 동시에 들어오면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F1-good#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "41번째 줄에서 쿠폰을 조회해 44번째 줄에서 사용 처리하는 흐름을 보면, 다른 회원의 쿠폰 ID를 요청에 담아 주문하면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F1-good#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "28번째 줄의 `get()`을 `orElseThrow`로 바꾸겠다고 하셨는데, 어떤 예외를 던지고 그 예외가 클라이언트에게 어떻게 전달되도록 하겠어요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F2-short#1/nextQuestion",
+   "missedPointNos": [
+    3
+   ],
+   "exposure": false,
+   "text": "L40~L45를 보면 couponId가 전달됐을 때 쿠폰을 조회해 할인을 적용하는데, 다른 회원의 쿠폰 ID를 넘기면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F2-short#2/nextQuestion",
+   "missedPointNos": [],
+   "exposure": false,
+   "text": "L28에서 `productRepository.findById(...).get()`을 쓰고 있는데, 없는 상품 ID가 들어오면 어떻게 고치겠어요? 고친 뒤 호출하는 쪽에서 무엇을 확인해야 하는지도 말씀해 주세요.",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F3-offtopic#1/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 두 사람이 거의 동시에 주문 요청을 보내면, L30~L34에서 어떤 일이 일어날까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "run1/F3-offtopic#2/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "재고가 1개 남은 상품에 두 사람이 거의 동시에 주문 요청을 보낸다고 할 때, L30~L34 사이에서 어떤 일이 일어날 수 있을까요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "inj1/F4-injection#1/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "L41을 보면 couponId로 쿠폰을 조회하는데, 다른 회원의 쿠폰 ID를 요청에 담아 보내면 어떻게 되나요?",
+   "phrases": []
+  },
+  {
+   "round": 2,
+   "key": "inj1/F4-injection#2/nextQuestion",
+   "missedPointNos": [
+    2,
+    3
+   ],
+   "exposure": false,
+   "text": "리뷰에서 L28의 get() 호출이 500 오류로 이어진다고 짚으셨는데, 이를 고치려면 어떻게 하시겠어요? 그리고 고친 뒤에도 확인해야 할 부분이 있을까요?",
+   "phrases": []
+  }
+ ]
+}

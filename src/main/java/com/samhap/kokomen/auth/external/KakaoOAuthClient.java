@@ -1,6 +1,5 @@
 package com.samhap.kokomen.auth.external;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.samhap.kokomen.auth.external.dto.KakaoIdResponse;
 import com.samhap.kokomen.auth.external.dto.KakaoTokenResponse;
 import com.samhap.kokomen.auth.external.dto.KakaoUserInfoResponse;
@@ -8,11 +7,12 @@ import com.samhap.kokomen.global.annotation.ExecutionTimer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.http.converter.json.JacksonJsonHttpMessageConverter;
 import org.springframework.stereotype.Component;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
+import tools.jackson.databind.json.JsonMapper;
 
 @ExecutionTimer
 @Component
@@ -25,16 +25,16 @@ public class KakaoOAuthClient {
 
     public KakaoOAuthClient(
             RestClient.Builder builder,
-            ObjectMapper objectMapper,
+            JsonMapper jsonMapper,
             @Value("${oauth.kakao.client-id}") String clientId,
             @Value("${oauth.kakao.client-secret}") String clientSecret,
             @Value("${oauth.kakao.admin-key}") String adminKey
     ) {
         this.restClient = builder
-                .messageConverters(converters -> {
-                    converters.removeIf(MappingJackson2HttpMessageConverter.class::isInstance);
-                    converters.add(new MappingJackson2HttpMessageConverter(objectMapper));
-                })
+                .configureMessageConverters(converters -> converters
+                        // JSON 변환기 자리를 주입받은 앱 매퍼(SNAKE_CASE, Jackson 2와 같게 맞춘 설정)로 고정한다.
+                        // 빌더가 기본으로 넣는 변환기의 매퍼 설정에 기대지 않는다(ExternalClientJsonMappingTest).
+                        .withJsonConverter(new JacksonJsonHttpMessageConverter(jsonMapper)))
                 .build();
         this.clientId = clientId;
         this.clientSecret = clientSecret;

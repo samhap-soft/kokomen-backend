@@ -1,7 +1,5 @@
 package com.samhap.kokomen.payment.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.samhap.kokomen.global.exception.InternalServerErrorException;
 import com.samhap.kokomen.payment.domain.PaymentState;
 import com.samhap.kokomen.payment.domain.TosspaymentsPayment;
@@ -15,6 +13,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 @Slf4j
 @RequiredArgsConstructor
@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class PaymentRecoveryService {
 
     private final TosspaymentsPaymentService tosspaymentsPaymentService;
+    private final TosspaymentsPaymentResultService tosspaymentsPaymentResultService;
     private final TosspaymentsClient tosspaymentsClient;
     private final TokenFacadeService tokenFacadeService;
     private final ObjectMapper objectMapper;
@@ -82,6 +83,8 @@ public class PaymentRecoveryService {
         int tokenCount = metadata.count();
 
         payment.updateState(PaymentState.COMPLETED);
+        // 승인 경로와 같은 변환으로 결과 행을 남긴다. 환불과 같은 paymentKey 재승인이 이 행을 읽는다.
+        tosspaymentsPaymentResultService.saveIfAbsent(tossResponse.toTosspaymentsPaymentResult(payment));
 
         TokenPurchase tokenPurchase = TokenPurchase.builder()
                 .memberId(payment.getMemberId())
@@ -104,7 +107,7 @@ public class PaymentRecoveryService {
     private PurchaseMetadata parseMetadata(String metadataJson) {
         try {
             return objectMapper.readValue(metadataJson, PurchaseMetadata.class);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new InternalServerErrorException("메타데이터 파싱에 실패했습니다.", e);
         }
     }

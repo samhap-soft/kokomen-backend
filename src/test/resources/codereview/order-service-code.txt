@@ -1,0 +1,63 @@
+package com.kokomen.order;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import org.springframework.stereotype.Service;
+
+@Service
+public class OrderService {
+
+    private final ProductRepository productRepository;
+    private final OrderRepository orderRepository;
+    private final CouponRepository couponRepository;
+
+    public OrderService(ProductRepository productRepository,
+                        OrderRepository orderRepository,
+                        CouponRepository couponRepository) {
+        this.productRepository = productRepository;
+        this.orderRepository = orderRepository;
+        this.couponRepository = couponRepository;
+    }
+
+    public Order createOrder(Long memberId, List<OrderItemRequest> items, Long couponId) {
+        List<OrderItem> orderItems = new ArrayList<>();
+        int totalPrice = 0;
+
+        for (OrderItemRequest item : items) {
+            Product product = productRepository.findById(item.getProductId()).get();
+
+            if (product.getStock() < item.getQuantity()) {
+                throw new IllegalStateException("재고가 부족합니다.");
+            }
+            product.setStock(product.getStock() - item.getQuantity());
+            productRepository.save(product);
+
+            totalPrice += product.getPrice() * item.getQuantity();
+            orderItems.add(new OrderItem(product.getId(), item.getQuantity(), product.getPrice()));
+        }
+
+        if (couponId != null) {
+            Coupon coupon = couponRepository.findById(couponId).orElse(null);
+            if (coupon != null) {
+                totalPrice -= coupon.getDiscountAmount();
+                coupon.setUsed(true);
+                couponRepository.save(coupon);
+            }
+        }
+
+        if (totalPrice >= 50000) {
+            totalPrice -= 0;
+        } else {
+            totalPrice += 3000;
+        }
+
+        Order order = new Order(memberId, orderItems, totalPrice);
+        try {
+            return orderRepository.save(order);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return null;
+        }
+    }
+}

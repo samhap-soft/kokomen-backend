@@ -38,7 +38,7 @@ kokomen-backend/
 ```
 
 ### 핵심 기술 스택
-- **Backend**: Spring Boot 3.x, Java 17
+- **Backend**: Spring Boot 4.1, Java 25
 - **Database**: MySQL 8.0 (Primary), Redis (Session & Cache)
 - **AI Integration**: OpenAI GPT-4, AWS Bedrock
 - **TTS**: Supertone Text-to-Speech
@@ -72,7 +72,7 @@ kokomen-backend/
 ## 빠른 시작
 
 ### 필수 요구사항
-- Java 17+
+- Java 25 (JDK)
 - Docker & Docker Compose
 - MySQL 8.0+
 - Redis 6.0+
@@ -138,7 +138,7 @@ docker compose -f test.yml up -d
 ### 메트릭 수집
 - **Spring Boot Actuator**: 애플리케이션 헬스체크
 - **Prometheus**: 메트릭 수집 (설정 가능)
-- **Custom Metrics**: 면접 진행률, API 응답시간 등
+- **Custom Metrics**: 루트 질문별 면접 시작 수(`root_question_interview_count`), API 응답시간(`http.server.requests` 히스토그램)
 
 ### 로깅
 - **Structured Logging**: JSON 형태 로그 출력
