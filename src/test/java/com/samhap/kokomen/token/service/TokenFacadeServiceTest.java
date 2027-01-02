@@ -79,7 +79,7 @@ class TokenFacadeServiceTest extends BaseTest {
                 .build());
 
         // when
-        tokenFacadeService.useToken(member.getId());
+        tokenFacadeService.useTokens(member.getId(), 1);
 
         // then
         Token updatedFreeToken = tokenRepository.findById(freeToken.getId()).get();
@@ -103,17 +103,22 @@ class TokenFacadeServiceTest extends BaseTest {
                 .type(TokenType.PAID)
                 .tokenCount(5)
                 .build());
-        tokenPurchaseRepository.save(TokenPurchaseFixtureBuilder.builder().memberId(member.getId()).build());
+        TokenPurchase tokenPurchase = tokenPurchaseRepository.save(
+                TokenPurchaseFixtureBuilder.builder().memberId(member.getId()).build());
 
         // when
-        tokenFacadeService.useToken(member.getId());
+        tokenFacadeService.useTokens(member.getId(), 1);
 
         // then
         Token updatedFreeToken = tokenRepository.findById(freeToken.getId()).get();
         Token updatedPaidToken = tokenRepository.findById(paidToken.getId()).get();
+        TokenPurchase updatedTokenPurchase = tokenPurchaseRepository.findById(tokenPurchase.getId()).get();
 
         assertThat(updatedFreeToken.getTokenCount()).isZero(); // 변화 없음
         assertThat(updatedPaidToken.getTokenCount()).isEqualTo(4);
+        // 유료 토큰을 쓴 만큼 구매 건도 줄고, 한 번이라도 쓴 구매 건은 환불할 수 없다(REFUNDABLE → USABLE)
+        assertThat(updatedTokenPurchase.getRemainingCount()).isEqualTo(tokenPurchase.getRemainingCount() - 1);
+        assertThat(updatedTokenPurchase.getState()).isEqualTo(TokenPurchaseState.USABLE);
     }
 
     // 결과 저장과 함께 차감하는 메서드는 저장 메서드가 트랜잭션보다 먼저 잡은 이 회원의 토큰 락 안에서만 부른다. 락 없이 부르면 커밋 전의
@@ -163,9 +168,9 @@ class TokenFacadeServiceTest extends BaseTest {
                 .build());
 
         // when & then
-        assertThatThrownBy(() -> tokenFacadeService.useToken(member.getId()))
+        assertThatThrownBy(() -> tokenFacadeService.useTokens(member.getId(), 1))
                 .isInstanceOf(BadRequestException.class)
-                .hasMessage("토큰을 이미 모두 소진하였습니다.");
+                .hasMessage("토큰 갯수가 부족합니다.");
     }
 
     @Test

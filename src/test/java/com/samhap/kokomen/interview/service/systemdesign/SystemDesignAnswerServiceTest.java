@@ -540,7 +540,7 @@ class SystemDesignAnswerServiceTest extends BaseTest {
      * 자정의 무료 토큰 재충전은 토큰 락 없이 무료 토큰 행 전체를 바꾼다. 답변 저장 트랜잭션은 면접을 처음 읽을 때 스냅숏을 만들므로, 그 뒤
      * 커밋된 재충전을 스냅숏으로 읽고 무료·유료를 나누면 무료 토큰이 있는데도 유료 토큰을 쓰고 환불할 수 있던 구매를 쓴다. 저장을 차감
      * 직전에 세우고 재충전을 커밋시킨 뒤 푼다(저장은 아직 토큰 행을 잠그지 않아 재충전이 기다리지 않는다). 무료 0, 유료 1(환불할 수 있는
-     * 구매 1건)에서 시작한다. 스냅숏은 REPEATABLE READ에서만 생긴다(테스트 커넥션 풀은 PoolResettingFlywayMigrationStrategy가 맞춘다).
+     * 구매 1건)에서 시작한다. 스냅숏은 REPEATABLE READ에서만 생긴다(PoolResettingFlywayMigrationStrategy가 마이그레이션 뒤 풀을 비운다).
      */
     @Test
     void 저장하는_사이_자정_무료_토큰_재충전이_커밋되면_유료_토큰이_아니라_무료_토큰을_쓴다() throws Exception {

@@ -112,23 +112,6 @@ public class TokenFacadeService {
         }
     }
 
-    @DistributedLock(prefix = TOKEN_LOCK_PREFIX, key = "#memberId")
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void useToken(Long memberId) {
-        if (tokenService.readFreeTokenCount(memberId) > 0) {
-            tokenService.useFreeToken(memberId);
-            return;
-        }
-
-        if (tokenService.readPaidTokenCount(memberId) > 0) {
-            tokenService.usePaidToken(memberId);
-            tokenPurchaseService.usePaidToken(memberId);
-            return;
-        }
-
-        throw new BadRequestException("토큰을 이미 모두 소진하였습니다.");
-    }
-
     /**
      * 토큰 락을 잡고 새 트랜잭션에서 차감한 뒤 커밋하고 락을 푼다. 결과를 먼저 커밋한 뒤 트랜잭션 밖에서 차감하는 곳(음성 질문 토큰, 이력서
      * 분석) 전용이다. 트랜잭션 안에서 부르지 않는다. 바깥 트랜잭션이 롤백돼도 차감은 돌아오지 않고, 두 번째 연결이 바깥 트랜잭션이 쥔 잠금을
