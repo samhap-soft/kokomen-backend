@@ -11,6 +11,8 @@ import com.samhap.kokomen.member.repository.MemberRepository;
 import com.samhap.kokomen.token.domain.Token;
 import com.samhap.kokomen.token.domain.TokenType;
 import com.samhap.kokomen.token.repository.TokenRepository;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,7 +54,7 @@ class TokenFacadeServiceConcurrencyTest extends BaseTest {
         for (int i = 0; i < threadCount; i++) {
             executorService.execute(() -> {
                 try {
-                    tokenFacadeService.useToken(member.getId());
+                    tokenFacadeService.useTokens(member.getId(), 1);
                     successCount.incrementAndGet();
                 } catch (Exception e) {
                     failCount.incrementAndGet();
@@ -91,16 +93,16 @@ class TokenFacadeServiceConcurrencyTest extends BaseTest {
         ExecutorService executorService = Executors.newFixedThreadPool(threadCount);
         CountDownLatch latch = new CountDownLatch(threadCount);
         AtomicInteger successCount = new AtomicInteger(0);
-        AtomicInteger failCount = new AtomicInteger(0);
+        Queue<String> failureMessages = new ConcurrentLinkedQueue<>();
 
         // when
         for (int i = 0; i < threadCount; i++) {
             executorService.execute(() -> {
                 try {
-                    tokenFacadeService.useToken(member.getId());
+                    tokenFacadeService.useTokens(member.getId(), 1);
                     successCount.incrementAndGet();
                 } catch (BadRequestException e) {
-                    failCount.incrementAndGet();
+                    failureMessages.add(e.getMessage());
                 } finally {
                     latch.countDown();
                 }
@@ -111,9 +113,10 @@ class TokenFacadeServiceConcurrencyTest extends BaseTest {
         executorService.shutdown();
 
         // then
+        // 토큰 락을 3초 안에 얻지 못한 요청도 BadRequestException이라, 실패는 모두 토큰 부족 때문인지 문구로 본다.
         Token updatedToken = tokenRepository.findByMemberIdAndType(member.getId(), TokenType.FREE).get();
         assertThat(successCount.get()).isEqualTo(3);
-        assertThat(failCount.get()).isEqualTo(7);
+        assertThat(failureMessages).hasSize(7).containsOnly("토큰 갯수가 부족합니다.");
         assertThat(updatedToken.getTokenCount()).isZero();
     }
 
