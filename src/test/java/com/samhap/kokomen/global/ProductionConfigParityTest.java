@@ -2,17 +2,24 @@ package com.samhap.kokomen.global;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.samhap.kokomen.global.config.PoolResettingFlywayMigrationStrategy;
+import com.zaxxer.hikari.HikariConfigMXBean;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.EntityManagerFactory;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
 import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.flyway.autoconfigure.FlywayMigrationStrategy;
+import org.springframework.boot.jdbc.DataSourceUnwrapper;
 import org.springframework.context.ApplicationContext;
 import org.springframework.core.env.EnumerablePropertySource;
 import org.springframework.core.env.Environment;
@@ -74,6 +81,22 @@ class ProductionConfigParityTest extends BaseTest {
     @Test
     void 테스트에서도_운영처럼_OSIV가_꺼져_있다() {
         assertThat(applicationContext.getBeanNamesForType(OpenEntityManagerInViewInterceptor.class)).isEmpty();
+    }
+
+    // 빈 스키마에 마이그레이션하는 컨텍스트(CI, 새 컨테이너)는 V53의 READ COMMITTED가 Flyway 연결에 남는다. 마이그레이션 뒤 풀을 비우는
+    // PoolResettingFlywayMigrationStrategy는 풀을 찾지 못하면 기동을 막지 않고 WARN만 남기므로, 풀을 비우지 못하는 설정으로 바뀌어도
+    // 테스트가 조용히 READ COMMITTED 연결로 돈다. 그 빈이 유일한 전략이고 Flyway가 앱의 HikariCP 풀에서 연결을 빌리는지 여기서 본다.
+    @Test
+    void 테스트에서도_운영처럼_Flyway가_앱의_HikariCP_풀에서_마이그레이션하고_뒤에_풀을_비운다() {
+        DataSource flywayDataSource = applicationContext.getBean(Flyway.class).getConfiguration().getDataSource();
+        HikariDataSource hikariDataSource = DataSourceUnwrapper.unwrap(flywayDataSource, HikariConfigMXBean.class,
+                HikariDataSource.class);
+
+        assertThat(applicationContext.getBeanProvider(FlywayMigrationStrategy.class).getIfUnique())
+                .isInstanceOf(PoolResettingFlywayMigrationStrategy.class);
+        assertThat(flywayDataSource).isSameAs(applicationContext.getBean(DataSource.class));
+        assertThat(hikariDataSource).isNotNull();
+        assertThat(hikariDataSource.getHikariPoolMXBean()).isNotNull();
     }
 
     // 운영은 spring.jpa.database: mysql로 MySQLDialect를 쓴다. 테스트만 다른 방언을 쓰면 생성 SQL이 운영과 갈린다.
