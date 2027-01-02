@@ -41,7 +41,7 @@ docker compose -f test.yml up -d
 - Kakao/Google OAuth for authentication
 - Flyway for DB migrations (`src/main/resources/db/migration/`)
   - On MySQL, Flyway applies every pending migration on one connection borrowed from the app's Hikari pool. A migration's `SET SESSION` values (isolation, lock waits, `sql_mode`, ...) carry into the later migrations of the same run; reset them at the end of the file with `SET SESSION <var> = DEFAULT`.
-  - `global/config/PoolResettingFlywayMigrationStrategy` soft-evicts the pool after every migrate, so app connections start from the server defaults (guarded by `PoolResettingFlywayMigrationStrategyTest` and `ProductionConfigParityTest`). Never use `SET GLOBAL`/`SET PERSIST` in a migration, and never edit an applied migration (its checksum covers comments too).
+  - `global/config/PoolResettingFlywayMigrationStrategy` soft-evicts the pool after the startup migrate, so app connections start from the server defaults (guarded by `PoolResettingFlywayMigrationStrategyTest` and `ProductionConfigParityTest`). Never use `SET GLOBAL`/`SET PERSIST` in a migration, don't put session settings in `spring.flyway.init-sqls` (Flyway reruns them on every connection it opens, also after startup), and never edit an applied migration (its checksum covers comments too). The full rules are in that class's Javadoc.
 - Spring REST Docs for API documentation
 - Micrometer + Prometheus for metrics (management port: 8081)
 
