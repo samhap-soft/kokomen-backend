@@ -117,7 +117,7 @@ class TokenFacadeServiceTest extends BaseTest {
         assertThat(updatedFreeToken.getTokenCount()).isZero(); // 변화 없음
         assertThat(updatedPaidToken.getTokenCount()).isEqualTo(4);
         // 유료 토큰을 쓴 만큼 구매 건도 줄고, 한 번이라도 쓴 구매 건은 환불할 수 없다(REFUNDABLE → USABLE)
-        assertThat(updatedTokenPurchase.getRemainingCount()).isEqualTo(9);
+        assertThat(updatedTokenPurchase.getRemainingCount()).isEqualTo(tokenPurchase.getRemainingCount() - 1);
         assertThat(updatedTokenPurchase.getState()).isEqualTo(TokenPurchaseState.USABLE);
     }
 
