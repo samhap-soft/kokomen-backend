@@ -11,11 +11,14 @@ import com.zaxxer.hikari.HikariConfigMXBean;
 import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
@@ -27,9 +30,14 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
 import org.springframework.boot.jdbc.DataSourceUnwrapper;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
+import org.springframework.boot.test.context.assertj.AssertableApplicationContext;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.StandardEnvironment;
 import org.springframework.jdbc.datasource.AbstractDataSource;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.datasource.SimpleDriverDataSource;
@@ -41,13 +49,16 @@ import org.springframework.jdbc.datasource.SimpleDriverDataSource;
 //
 // 앱 컨텍스트(BaseTest)는 쓰지 않는다. 그 컨텍스트는 이미 마이그레이션한 DB에서 뜨면 적용할 마이그레이션이 없어 누수가 생기지 않는다.
 // SystemDesignSeedScriptTest처럼 스크래치 스키마를 쓰고, 여기서는 테스트마다 새로 만든다. ApplicationContextRunner는 application.yml을 읽지
-// 않는다. 운영 Flyway 설정 중 기본값과 다른 것은 baseline-on-migrate뿐이고, 빈 스키마에서는 하는 일이 없어 그대로 둔다.
+// 않는다. 운영 Flyway 설정 중 기본값과 다른 것은 baseline-on-migrate뿐이고, 빈 스키마에서는 하는 일이 없어 그대로 둔다. 테스트 JVM의
+// 시스템 속성과 환경 변수도 읽지 않게 지운다(probeRunner).
 //
 // 풀 크기만큼 연결을 한꺼번에 쥐고 모두 본다. 풀이 쥘 수 있는 연결이 그것뿐이라, 풀에 남은 연결(Flyway가 쓴 연결 포함)이 반드시 그중에
 // 있다. 그래서 풀 크기가 실제로 그 값인지 먼저 본다.
 class PoolResettingFlywayMigrationStrategyTest {
 
     private static final String SCRATCH_SCHEMA = "kokomen_test_pool_reset_scratch";
+    // 바깥 설정이 Flyway를 보내려는 스키마다. 대조군은 매번 만들고, 격리 테스트는 격리가 깨질 때만 만든다. 스크래치 스키마와 함께 지운다.
+    private static final String OUTSIDE_SCHEMA = "kokomen_test_pool_reset_outside";
     private static final String ADMIN_JDBC_URL = "jdbc:mysql://localhost:13306/?serverTimezone=Asia/Seoul";
     private static final String SCRATCH_JDBC_URL =
             "jdbc:mysql://localhost:13306/" + SCRATCH_SCHEMA + "?serverTimezone=Asia/Seoul&characterEncoding=UTF-8";
@@ -60,34 +71,30 @@ class PoolResettingFlywayMigrationStrategyTest {
                    @@session.lock_wait_timeout, @@global.lock_wait_timeout
             """;
 
-    private static final ApplicationContextRunner WITHOUT_POOL_RESET = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(DataSourceAutoConfiguration.class, FlywayAutoConfiguration.class))
-            .withPropertyValues(
-                    "spring.datasource.url=" + SCRATCH_JDBC_URL,
-                    "spring.datasource.username=root",
-                    "spring.datasource.password=root",
-                    "spring.datasource.hikari.maximum-pool-size=" + POOL_SIZE,
-                    "spring.flyway.locations=classpath:db/pool-reset-probe");
+    private static final ApplicationContextRunner WITHOUT_POOL_RESET =
+            probeRunner(AnnotationConfigApplicationContext::new);
     private static final ApplicationContextRunner WITH_POOL_RESET =
             WITHOUT_POOL_RESET.withUserConfiguration(PoolResettingFlywayMigrationStrategy.class);
 
     private Logger strategyLogger;
     private ListAppender<ILoggingEvent> strategyLogs;
 
+    // 로그 수집을 SQL보다 먼저 붙인다. setUp이 실패해도 JUnit은 tearDown을 부르는데, 그때 뗄 로거가 없으면 NPE가 원래 실패에 덧붙고
+    // 스키마 정리를 건너뛴다.
     @BeforeEach
     void setUp() throws SQLException {
-        executeAsAdmin("DROP DATABASE IF EXISTS " + SCRATCH_SCHEMA);
-        executeAsAdmin("CREATE DATABASE " + SCRATCH_SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci");
         strategyLogger = (Logger) LoggerFactory.getLogger(PoolResettingFlywayMigrationStrategy.class);
         strategyLogs = new ListAppender<>();
         strategyLogs.start();
         strategyLogger.addAppender(strategyLogs);
+        dropSchemas();
+        executeAsAdmin("CREATE DATABASE " + SCRATCH_SCHEMA + " CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci");
     }
 
     @AfterEach
     void tearDown() throws SQLException {
         strategyLogger.detachAppender(strategyLogs);
-        executeAsAdmin("DROP DATABASE IF EXISTS " + SCRATCH_SCHEMA);
+        dropSchemas();
     }
 
     // 대조군이다. 풀을 비우지 않으면 마이그레이션을 적용한 Flyway 연결이 세션 값을 지닌 채 풀에 남는 것을 이 준비로 볼 수 있어야,
@@ -199,6 +206,72 @@ class PoolResettingFlywayMigrationStrategyTest {
         });
     }
 
+    // 대조군이다. spring.flyway.schemas가 컨텍스트에 닿으면 Flyway는 그 스키마를 만들고 probe 마이그레이션을 거기 적용한다. 바깥
+    // 스키마가 생기는 것을 이 준비로 볼 수 있어야 아래 두 격리 테스트가 빈 검사로 통과하지 않는다. 값은 격리가 지우지 않는
+    // withPropertyValues로 준다.
+    @Test
+    void Flyway_설정이_컨텍스트에_닿으면_probe_마이그레이션은_바깥_스키마로_간다() {
+        WITH_POOL_RESET.withPropertyValues("spring.flyway.schemas=" + OUTSIDE_SCHEMA).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(schemaExists(OUTSIDE_SCHEMA)).isTrue();
+        });
+    }
+
+    // 테스트 JVM의 시스템 속성에 Flyway 설정이 있어도 probe 마이그레이션은 스크래치 스키마에만 닿는다.
+    @Test
+    void 시스템_속성의_Flyway_설정은_probe_마이그레이션에_닿지_않는다() {
+        WITH_POOL_RESET.withSystemProperties("spring.flyway.schemas=" + OUTSIDE_SCHEMA).run(context -> {
+            assertThat(System.getProperty("spring.flyway.schemas")).isEqualTo(OUTSIDE_SCHEMA);
+            assertMigratedOnlyScratchSchema(context);
+        });
+    }
+
+    // 환경 변수도 같다. 테스트 JVM의 환경 변수는 바꿀 수 없어, StandardEnvironment가 시스템 속성과 환경 변수를 읽는 두 메서드를 바꾼
+    // 환경으로 띄운다. 시스템 속성은 없고 환경 변수는 SPRING_FLYWAY_SCHEMAS 하나뿐이라, 이 환경을 그대로 쓰는 컨텍스트라면
+    // spring.flyway.schemas를 그 값으로 읽는다. 테스트 JVM에 같은 키가 있어도 이 준비는 흔들리지 않는다.
+    @Test
+    void 환경_변수의_Flyway_설정은_probe_마이그레이션에_닿지_않는다() {
+        StandardEnvironment environment = new StandardEnvironment() {
+            @Override
+            public Map<String, Object> getSystemProperties() {
+                return Map.of();
+            }
+
+            @Override
+            public Map<String, Object> getSystemEnvironment() {
+                return Map.of("SPRING_FLYWAY_SCHEMAS", OUTSIDE_SCHEMA);
+            }
+        };
+        assertThat(environment.getProperty("spring.flyway.schemas")).isEqualTo(OUTSIDE_SCHEMA);
+
+        probeRunner(() -> {
+            AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+            context.setEnvironment(environment);
+            return context;
+        }).withUserConfiguration(PoolResettingFlywayMigrationStrategy.class)
+                .run(PoolResettingFlywayMigrationStrategyTest::assertMigratedOnlyScratchSchema);
+    }
+
+    // ApplicationContextRunner의 환경은 테스트 JVM의 시스템 속성과 환경 변수를 물려받고, withPropertyValues는 준 키만 덮는다. 그러면
+    // SPRING_FLYWAY_SCHEMAS나 -Dspring.flyway.url 같은 바깥 설정이 probe 마이그레이션을 스크래치 스키마 밖(다른 스키마, 다른 서버)에
+    // 적용하는데, tearDown은 그곳을 지우지 않는다. 그래서 띄우기 전에 두 속성 소스를 지운다.
+    private static ApplicationContextRunner probeRunner(Supplier<ConfigurableApplicationContext> contextFactory) {
+        return new ApplicationContextRunner(contextFactory)
+                .withInitializer(context -> {
+                    MutablePropertySources propertySources = context.getEnvironment().getPropertySources();
+                    propertySources.remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+                    propertySources.remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+                })
+                .withConfiguration(AutoConfigurations.of(DataSourceAutoConfiguration.class,
+                        FlywayAutoConfiguration.class))
+                .withPropertyValues(
+                        "spring.datasource.url=" + SCRATCH_JDBC_URL,
+                        "spring.datasource.username=root",
+                        "spring.datasource.password=root",
+                        "spring.datasource.hikari.maximum-pool-size=" + POOL_SIZE,
+                        "spring.flyway.locations=classpath:db/pool-reset-probe");
+    }
+
     // 빈 스키마에 V1을 적용하고 컨텍스트를 닫는다. V1이 남긴 연결 id를 돌려준다.
     private static long migrateOnce(ApplicationContextRunner runner) {
         runner.run(context -> assertThat(context).hasNotFailed());
@@ -207,6 +280,13 @@ class PoolResettingFlywayMigrationStrategyTest {
         } catch (SQLException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // 바깥 스키마는 생기지 않았고, V1은 스크래치 스키마에 적용됐다.
+    private static void assertMigratedOnlyScratchSchema(AssertableApplicationContext context) throws SQLException {
+        assertThat(context).hasNotFailed();
+        assertThat(schemaExists(OUTSIDE_SCHEMA)).as("바깥 스키마 %s가 있는지", OUTSIDE_SCHEMA).isFalse();
+        assertThat(readMigrationConnectionId()).isPositive();
     }
 
     // 하나씩 빌리고 돌려주면 같은 연결만 다시 받을 수 있어, 풀 크기만큼 한꺼번에 쥔다.
@@ -247,6 +327,23 @@ class PoolResettingFlywayMigrationStrategyTest {
             resultSet.next();
             return resultSet.getLong(1);
         }
+    }
+
+    private static boolean schemaExists(String schema) throws SQLException {
+        try (Connection adminConnection = DriverManager.getConnection(ADMIN_JDBC_URL, "root", "root");
+             PreparedStatement statement = adminConnection.prepareStatement(
+                     "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?")) {
+            statement.setString(1, schema);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                resultSet.next();
+                return resultSet.getLong(1) > 0;
+            }
+        }
+    }
+
+    private static void dropSchemas() throws SQLException {
+        executeAsAdmin("DROP DATABASE IF EXISTS " + SCRATCH_SCHEMA);
+        executeAsAdmin("DROP DATABASE IF EXISTS " + OUTSIDE_SCHEMA);
     }
 
     private static void executeAsAdmin(String sql) throws SQLException {

@@ -86,12 +86,14 @@ class ProductionConfigParityTest extends BaseTest {
     // 빈 스키마에 마이그레이션하는 컨텍스트(CI, 새 컨테이너)는 V53의 READ COMMITTED가 Flyway 연결에 남는다. 마이그레이션 뒤 풀을 비우는
     // PoolResettingFlywayMigrationStrategy는 풀을 찾지 못하면 기동을 막지 않고 WARN만 남기므로, 풀을 비우지 못하는 설정으로 바뀌어도
     // 테스트가 조용히 READ COMMITTED 연결로 돈다. 그 빈이 유일한 전략이고 Flyway가 쓰는 DataSource가 앱의 HikariCP 풀인지 여기서 본다.
+    // 전략 빈은 직접 센다. getIfUnique는 전략이 여럿이어도 @Primary 빈이 있으면 그 빈을 돌려준다.
     // 풀을 실제로 비우는지는 PoolResettingFlywayMigrationStrategyTest가 본다.
     @Test
     void 테스트에서도_운영처럼_풀_비우기_전략이_유일하고_Flyway가_앱의_HikariCP_풀을_쓴다() {
         DataSource flywayDataSource = applicationContext.getBean(Flyway.class).getConfiguration().getDataSource();
 
-        assertThat(applicationContext.getBeanProvider(FlywayMigrationStrategy.class).getIfUnique())
+        assertThat(applicationContext.getBeansOfType(FlywayMigrationStrategy.class).values())
+                .singleElement()
                 .isInstanceOf(PoolResettingFlywayMigrationStrategy.class);
         assertThat(flywayDataSource).isSameAs(applicationContext.getBean(DataSource.class));
         assertThat(DataSourceUnwrapper.unwrap(flywayDataSource, HikariConfigMXBean.class, HikariDataSource.class))
